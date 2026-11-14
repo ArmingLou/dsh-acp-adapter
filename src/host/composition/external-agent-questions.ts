@@ -1,9 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-subagent'
-import type {} from '@deepseek-ai/dsh-experimental-agent-team'
 import type {} from '../../contract/external-subagent.ts'
 import type { AcpNativeUserQuestionService, AcpPermissionQuestionService } from '../../domain/policy/elicitation.ts'
+import { legacyTeams } from '../teams/legacy-team.ts'
 
 type QuestionRequest = Parameters<AcpNativeUserQuestionService['ask']>[0]
 
@@ -46,44 +46,61 @@ export function externalAgentPermissionQuestions(
       if (agents === undefined || child === undefined || request.agent !== child || agents.get(child.id) !== child)
         throw new ExternalPermissionQuestionError('CALLER_NOT_LIVE')
       if (request.signal?.aborted) throw new ExternalPermissionQuestionError('ASK_ABORTED')
-      if (agents.roots().includes(child)) return native.ask(request)
+      const subagents = ctx.get('subagents', false)
+      if (subagents === undefined) throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
+      // 0.2.2 removed AgentRegistry.roots/isOwnedBy; the subagent service owns
+      // the live runtime tree, and its parent catalogs are the durable proof of
+      // each edge. A root asks its own native question.
+      const root = (() => {
+        try {
+          return subagents.rootOf(child)
+        } catch {
+          throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
+        }
+      })()
+      if (root === child) return native.ask(request)
 
       const projections = ctx.get('sessionProjections', false)
       if (projections === undefined) throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
       const zh = locale?.toLowerCase().startsWith('zh') === true
-      const path: { agent: Agent; name: string }[] = []
-      const seen = new Set<Agent>()
-      let root = child
-      while (!agents.roots().includes(root)) {
-        if (seen.has(root) || agents.get(root.id) !== root || root.session.header.origin !== 'subagent')
-          throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
-        seen.add(root)
-        const view = projections.snapshot(root.session, ['subagent', 'acpExecution']).values
+      const parentOfId = new Map<string, string>(
+        (await subagents.listDescendants(root.id)).map((entry) => [String(entry.id), String(entry.parentId)]),
+      )
+      const chain: Agent[] = []
+      const seen = new Set<string>()
+      for (let cursor: string | undefined = String(child.id); cursor !== undefined; cursor = parentOfId.get(cursor)) {
+        if (seen.has(cursor)) throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
+        seen.add(cursor)
+        const agent = agents.get(cursor as never)
+        if (agent === undefined) throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
+        chain.unshift(agent)
+        if (cursor === String(root.id)) break
+      }
+      if (chain[0] !== root) throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
+
+      const path = chain.slice(1).map((agent) => {
+        if (agent.session.header.origin !== 'subagent') throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
+        const view = projections.snapshot(agent.session, ['subagent', 'acpExecution']).values
         const identity = view.subagent
-        if (identity == null || !root.session.isOwnSeq(identity.seq) || view.acpExecution?.externalSubagent === true)
+        if (identity == null || !agent.session.isOwnSeq(identity.seq) || view.acpExecution?.externalSubagent === true)
           throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
-        const membership = ctx.get('agentTeams', false)?.tryMembership(root)
-        path.unshift({
-          agent: root,
+        const membership = legacyTeams(ctx)?.tryMembership(agent)
+        return {
+          agent,
           name:
             sourceText(membership?.role === 'teammate' ? membership.name : (identity.label ?? '')) ||
             (zh ? '子 Agent' : 'Subagent'),
-        })
-        // The runtime owner is authoritative. Persisted parentSession is not a
-        // permission to route a restored independent fork to an old parent.
-        const owners = agents.list().filter((candidate) => agents.isOwnedBy(root.id, candidate))
-        if (owners.length !== 1) throw new ExternalPermissionQuestionError('DELEGATED_CALLER')
-        root = owners[0]!
-      }
-      const chain = [root, ...path.map((entry) => entry.agent)]
+        }
+      })
       const current = () =>
         getAgent() === child &&
         child.status === 'running' &&
-        agents.roots().includes(root) &&
-        chain.every(
-          (agent, index) =>
-            agents.get(agent.id) === agent && (index === 0 || agents.isOwnedBy(agent.id, chain[index - 1]!)),
-        )
+        agents.get(root.id) === root &&
+        chain.every((agent, index) => {
+          if (agents.get(agent.id) !== agent) return false
+          if (index === 0) return true
+          return parentOfId.get(String(agent.id)) === String(chain[index - 1]!.id)
+        })
       if (!current()) throw new ExternalPermissionQuestionError('ASK_ABORTED')
 
       const lifetime = new AbortController()

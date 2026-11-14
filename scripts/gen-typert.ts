@@ -15,6 +15,9 @@
 //
 // Artifacts are written to lib/typert.host.{js,d.ts} and
 // lib/typert.remote-client.{js,d.ts,d.ts.map}; the map is not published.
+// 0.2.2's generator validates files[] of the STAGED manifest against every
+// artifact it will emit (map included), so staging declares the map while the
+// published manifest keeps omitting it.
 //
 // Usage: node scripts/gen-typert.ts [--check]
 //   --check  fail if lib/ artifacts are missing or stale vs a fresh regen.
@@ -136,6 +139,11 @@ function stage() {
   mkdirSync(staged, { recursive: true })
   writeJson(join(staged, 'package.json'), {
     ...REAL_PKG,
+    // 0.2.2 起 typert 生成器要求 staged manifest 的 files[] 声明它将要产出的
+    // 全部 artifact——含 Remote 的 .d.ts.map。发布面（真实 package.json）刻意
+    // 不收 map（verify-bundle 明确禁止 tarball 携带 declaration map），所以只在
+    // 这一份 staging 清单里补齐，产物落盘后照旧只发布 .js/.d.ts。
+    files: [...new Set([...(REAL_PKG.files ?? []), 'lib/typert.host.js', 'lib/typert.host.d.ts', 'lib/typert.remote-client.js', 'lib/typert.remote-client.d.ts', 'lib/typert.remote-client.d.ts.map'])],
     exports: {
       './client': REAL_PKG.exports['./client'],
       './service': {

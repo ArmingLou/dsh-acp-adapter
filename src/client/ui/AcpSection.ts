@@ -245,16 +245,11 @@ function Loaded({
   // Delegate placement, scrolling, focus and keyboard interaction to the native Menu.
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [addMenuSide, setAddMenuSide] = useState<'bottom' | 'top'>('bottom')
-  const addAnchorRect = useRef<DOMRect | null>(null)
   const catalogMenuId = `acp-catalog-${useId().replaceAll(':', '')}`
-  const getCatalogAnchorRect = useCallback((): DOMRect | null => addAnchorRect.current, [])
-  const onCatalogMeasure = useCallback((rect: DOMRect, side: 'bottom' | 'top', sideChanged: boolean): void => {
-    addAnchorRect.current = rect
+  const onCatalogMeasure = useCallback((_rect: DOMRect, side: 'bottom' | 'top', sideChanged: boolean): void => {
     if (sideChanged) setAddMenuSide(side)
   }, [])
-  const clearCatalogAnchor = useCallback((): void => {
-    addAnchorRect.current = null
-  }, [])
+  const clearCatalogAnchor = useCallback((): void => {}, [])
   // Opening the panel reads saved health facts; only an explicit recheck probes.
   useEffect(() => {
     panel.refreshHealth()
@@ -413,7 +408,6 @@ function Loaded({
         className: css.addMenu ?? '',
         listClassName: `${css.catalogMenu ?? ''} ${catalogMenuId}`,
         side: addMenuSide,
-        getAnchorRect: getCatalogAnchorRect,
         items: [
           ...(verified.length === 0
             ? []

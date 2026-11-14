@@ -2,9 +2,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-subagent'
-import type {} from '@deepseek-ai/dsh-experimental-agent-team'
 import type {} from '../../contract/external-subagent.ts'
 import type { AcpApprovalChildView } from '../../contract/remote.ts'
+import { legacyTeams } from '../teams/legacy-team.ts'
 
 /** Discover only live, descriptor-backed descendants; persisted lineage alone grants nothing. */
 export function createApprovalChildrenReader(ctx: Context, owns: (provider: string) => boolean) {
@@ -23,7 +23,7 @@ export function createApprovalChildrenReader(ctx: Context, owns: (provider: stri
     }
     const result: AcpApprovalChildView[] = []
     const labelOf = (child: Agent, label: string | undefined): string => {
-      const membership = ctx.get('agentTeams', false)?.tryMembership(child)
+      const membership = legacyTeams(ctx)?.tryMembership(child)
       return membership?.role === 'teammate' ? membership.name : (label ?? child.id)
     }
     for (const child of agents.list()) {
@@ -35,15 +35,20 @@ export function createApprovalChildrenReader(ctx: Context, owns: (provider: stri
       const visited = new Set<SessionId>()
       let current: Agent | undefined = child
       while (current !== undefined && current !== root) {
-        if (visited.has(current.id) || agents.get(current.id) !== current) break
-        visited.add(current.id)
-        const currentIdentity = identityOf(current)
+        const node: Agent = current
+        if (visited.has(node.id) || agents.get(node.id) !== node) break
+        visited.add(node.id)
+        const currentIdentity = identityOf(node)
         const parent: Agent | undefined =
-          current.session.header.parentSession === undefined
+          node.session.header.parentSession === undefined
             ? undefined
-            : agents.get(current.session.header.parentSession)
-        if (currentIdentity === undefined || parent === undefined || !agents.isOwnedBy(current.id, parent)) break
-        path.unshift({ sessionId: current.id, name: labelOf(current, currentIdentity.label) })
+            : agents.get(node.session.header.parentSession)
+        if (currentIdentity === undefined || parent === undefined) break
+        // 0.2.2 removed AgentRegistry.isOwnedBy; the parent's durable subagent
+        // catalog is the host's own proof that this exact session is its child.
+        const catalog = projections.snapshot(parent.session, ['subagentCatalog']).values.subagentCatalog
+        if (catalog?.some((entry) => entry.id === node.id) !== true) break
+        path.unshift({ sessionId: node.id, name: labelOf(node, currentIdentity.label) })
         current = parent
       }
       if (current !== root || path.length === 0 || agents.get(root.id) !== root) continue

@@ -15,12 +15,7 @@ import {
   type SessionLike,
 } from '../../domain/session/session-facts.ts'
 import { currentModelContextSnapshots } from '../../domain/session/model-context-snapshots.ts'
-
-declare module '@deepseek-ai/dsh-session-projection' {
-  interface SessionProjectionStateMap {
-    acpExecution: SessionFacts
-  }
-}
+import { readHostProjection, readProjection } from './projection-read.ts'
 
 const externalRecordView: AcpExecutionView = { externalSubagent: true }
 const ordinarySessionView: AcpExecutionView = { externalSubagent: false }
@@ -35,10 +30,10 @@ export const acpExecutionProjection = {
     viewSchema: z.object({ externalSubagent: z.boolean() }),
     view: (state) => (state.externalSubagent ? externalRecordView : ordinarySessionView),
   },
-} satisfies ProjectionDefinition<'acpExecution'>
+} satisfies ProjectionDefinition<'acpExecution', SessionFacts>
 
 export function readSessionFacts(ctx: Context, session: Session): SessionFacts {
-  const state = ctx.sessionProjections.stateOf(session, 'acpExecution')
+  const state = readHostProjection<SessionFacts>(ctx, session, 'acpExecution')
   if (state === undefined) throw new Error('ACP execution projection is unavailable')
   return state
 }
@@ -88,9 +83,17 @@ export function acpSessionView(ctx: Context, session: Session | undefined): Sess
       return currentModelContextSnapshots(session.deriveMessages(), skillEntryPointAvailable)
     },
     get permissions() {
-      const state = ctx.sessionProjections.stateOf(session, 'permissions')
+      // 0.2.2 replaced the `permissions` knob projection with the effective
+      // preset name; resolve that preset back to its sandbox/approval bundle.
+      const state = readProjection(ctx, session, 'permissions')
       if (state === undefined) throw new Error('DSH permission projection is unavailable')
-      return state
+      try {
+        const spec = ctx.get('permissionPresets', false)?.resolve(state.currentValue)
+        return { sandbox: spec?.sandbox ?? null, approval: spec?.approval ?? null }
+      } catch {
+        // `custom` and an uncomposed Auto have no fixed bundle.
+        return { sandbox: null, approval: null }
+      }
     },
     append: (type, data) => session.append(type as keyof SessionEventMap, data as never),
     watchTurnEnd: (listener) =>
@@ -132,7 +135,7 @@ export function acpSessionView(ctx: Context, session: Session | undefined): Sess
     },
     publishPlan: (todos) => {
       // tool-todo is optional. Its projection owns current plan state and the native dock.
-      if (ctx.sessionProjections.stateOf(session, 'todos') === undefined) return
+      if (readProjection(ctx, session, 'todos') === undefined) return
       session.append('todo/write', { todos: [...todos] })
     },
   }

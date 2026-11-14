@@ -244,7 +244,10 @@ export function installInstalledProfileRegistry(
   options: InstalledProfileRegistryOptions = {},
 ): InstalledProfileRegistry {
   const toolBridgeKey = createDshToolBridgeKey()
-  const disposeExecutionProjection = ctx.sessionProjections.register(acpExecutionProjection)
+  // 0.2.2 registration is awaitable; retain the registration's handle and
+  // release it in the same ordered teardown position as before.
+  const executionProjection = ctx.sessionProjections.register(acpExecutionProjection)
+  const disposeExecutionProjection = () => executionProjection.then((handle) => handle.dispose())
   let disposed = false
   const log = createAcpLogger(ctx.logger)
   const sidecar = installAcpSidecar(ctx)

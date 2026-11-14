@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
 import { RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type * as acp from '@agentclientprotocol/sdk'
 import { Server } from '@modelcontextprotocol/server'
@@ -985,17 +985,12 @@ export async function createDshToolBridge(
               diagnosticTargetRole = 'unknown'
             }
           }
-          releaseExecution = await executionScheduler.acquire(
-            () =>
-              tools.executionMode({
-                callId: hostCallId as never,
-                name: definition.name,
-                arguments: args,
-                agent,
-                signal: dispatchSignal,
-              }).kind,
-            dispatchSignal,
-          )
+          releaseExecution = await executionScheduler.acquire(() => {
+            // 0.2.2 removed ToolsService.executionMode; the executor pipeline
+            // classifies a call by its resolved definition's own predicate.
+            const tool = tools.executable(definition.name, agent)
+            return tool?.isConcurrencySafe?.(args) === true ? 'parallel' : 'exclusive'
+          }, dispatchSignal)
           if (
             releaseExecution === undefined ||
             dispatchSignal.aborted ||
@@ -1089,17 +1084,27 @@ export async function createDshToolBridge(
             bodySignal.addEventListener('abort', onDispatchAbort, { once: true })
             if (bodySignal.aborted) onDispatchAbort()
           }
-          let result: Awaited<ReturnType<typeof tools.execute>>
+          let result: ToolExecutionResult
           try {
-            result = await agents.withInitiator(agent, () =>
+            // 0.2.2 replaced the single-call ToolsService.execute with a batch
+            // entry point; this bridge dispatches one call at a time.
+            const settled = await agents.withInitiator(agent, () =>
               tools.execute({
-                callId: hostCallId as never,
-                name: definition.name,
-                arguments: args,
+                calls: [
+                  {
+                    type: 'tool-call',
+                    id: hostCallId as never,
+                    name: definition.name,
+                    arguments: JSON.stringify(args),
+                  },
+                ],
                 agent,
                 signal: bodySignal,
               }),
             )
+            const outcome = settled.results[0]?.result
+            if (outcome === undefined) throw new Error('ACP_HOST_TOOL_BATCH_EMPTY')
+            result = outcome
             if (toolErrorInfoCode(result.error) === TOOL_ABORTED_BEFORE_DISPATCH)
               callRecord.abortedBeforeDispatch = true
             if (diagnosticEnabled && diagnosticBase !== undefined) {
