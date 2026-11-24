@@ -4,6 +4,32 @@
 
 User-facing changes and upgrade notes. See [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for publication dates, exact installation instructions, and checksums. Historical entries were reconstructed from tag diffs; npm packages were not republished.
 
+## 0.2.1-rc.2.6
+
+### 中文
+
+- 兼容 DSH `0.2.3-alpha.2`：开发目标、peer 版本与 `engines.dsh` 一并升到该版本，`engines.node` 跟随宿主改为 `^24.22.3 || >=26.13.1`（Node 22 不再支持）。
+- 迁移到 Cordis 4.2：`ctx.root` 改用 `ctx[Context.root]`（6 处），否则读取会抛 `cannot get property "root" without inject`。
+- `@deepseek-ai/dsh-llm/brand` 子路径已移除，`MessageId` 改从包根导入；`SessionStatusSnapshot` 改从 `@deepseek-ai/dsh-client-ui-session-status/client` 导入，并新增对应开发依赖。
+- 原生工具桥接按 0.2.3 的「步骤准入」取 `ResolvedToolSet` 再 `tools.execute`：条件注册的工具（`web_search` / `web_fetch`）此前会被判为 `UNKNOWN_TOOL`，现在与宿主模型步骤一致地准入并在单次调用后释放。
+- PTC 模式的 `run_code` 从注册表移到 executor-owned：桥接仍从 **assembled schemas** 里识别并列出它，为它合成仅用于目录/派发的定义，并由 executor 执行；native 与 ptc 两种目录不再因注册表差异丢掉 lease。
+- 步骤准入在宿主未提供 `tools.resolve()` 时（测试替身、诊断宿主）回退为普通 batch，不再因缺少优化入口把调用误报为工具错误。
+- 外部权限提问在等待人工回答期间重新读取 subagent 运行时归属；归属变化立即以 `ASK_ABORTED` 失败，迟到的回答不会写回已改挂或已替换的子会话。
+- 已接受的 parent flush 若跨过组合拆除（投影注册先被释放），`turnOpen` 回退为按 Session 日志折叠 `turn/start`/`turn/end`，不再中断排空事务。
+- 无行为变化；升级后需重启 dsh 使新宿主类型/协议生效。
+
+### English
+
+- Compatible with DSH `0.2.3-alpha.2`: the development target, peer versions and `engines.dsh` now name that release, and `engines.node` follows the host (`^24.22.3 || >=26.13.1`; Node 22 is no longer supported).
+- Migrated to Cordis 4.2: `ctx.root` becomes `ctx[Context.root]` (6 sites); the old read now throws `cannot get property "root" without inject`.
+- The removed `@deepseek-ai/dsh-llm/brand` subpath is replaced by the package-root `MessageId` import, and `SessionStatusSnapshot` now comes from `@deepseek-ai/dsh-client-ui-session-status/client` with its own development dependency.
+- The native tool bridge now obtains a `ResolvedToolSet` from step admission before `tools.execute`; conditionally registered tools (`web_search` / `web_fetch`) previously failed as `UNKNOWN_TOOL` and now admit exactly as a host model step does, releasing the set after the single call.
+- PTC's `run_code` moved from the registry to executor ownership: the bridge now recognizes it from the **assembled schemas**, lists it, and synthesizes a directory/dispatch-only definition while the executor executes it, so native and ptc directories both keep their lease.
+- Step admission falls back to the plain batch when the host exposes no `tools.resolve()` (service doubles, diagnostic hosts) instead of reporting the call as a tool error.
+- External permission questions re-read the subagent runtime ownership while the human decides; a changed ownership aborts with `ASK_ABORTED` so a late answer never lands on a re-parented or replaced child.
+- An accepted parent flush that outlives composition teardown (projection registration released first) now folds `turnOpen` from the Session log instead of failing the drain.
+- No behavior change; restart dsh after upgrading so the new host types/protocols take effect.
+
 ## 0.2.1-rc.2.5
 
 ### 中文

@@ -5,7 +5,7 @@ import LlmRuntime, { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PostToolDecision } from '@deepseek-ai/dsh-tools'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -13,6 +13,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -107,7 +108,7 @@ async function createHarness(sessionId: string) {
     await ctx.plugin(SessionStore),
     await ctx.plugin(SessionProjectionRegistry),
     await ctx.plugin(SystemPrompt, {}),
-    await ctx.plugin(ToolRuntime),
+    await installNativeToolRuntime(ctx),
     await ctx.plugin(AgentRegistry),
     await ctx.plugin(AgentLoop, { agents: [] }),
   ]
@@ -121,24 +122,26 @@ async function createHarness(sessionId: string) {
   const bridgedExecute = vi.fn(async () => {
     bridgeExecutionEntered.resolve()
     await bridgeGate
-    return [{ type: 'text' as const, text: 'host tool completed' }]
+    return 'host tool completed'
   })
   let feedbackMessageId: string | undefined
   ctx.tools.register(
-    defineContentToolFixture({
+    defineTool({
       name: 'bridge_feedback',
       description: 'A local test tool exposed over the bridge.',
       parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       execute: bridgedExecute,
     }),
   )
   ctx.tools.register(
-    defineContentToolFixture({
+    defineTool({
       name: 'native_step',
       description: 'Continue the native agent loop.',
       parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute() {
-        return [{ type: 'text', text: 'native step completed' }]
+        return 'native step completed'
       },
     }),
   )

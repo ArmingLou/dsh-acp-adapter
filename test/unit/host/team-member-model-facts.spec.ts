@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool, RUN_CODE_NAME, type PostToolDecision } from '@deepseek-ai/dsh-tools'
+import { defineTool, RUN_CODE_NAME, type PostToolDecision } from '@deepseek-ai/dsh-tools'
 import { PtcRuntime, type PtcRunRequest, type PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
-import type { TeamMemberView } from '@deepseek-ai/dsh-experimental-agent-team'
+import type { LegacyTeamMemberView } from '../../../src/host/teams/legacy-team.ts'
 import { installTeamMemberModelFacts } from '../../../src/host/teams/member-model-tools.ts'
 import { readMemberRequestModel } from '../../../src/host/teams/member-model-facts.ts'
+import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { installNativeToolRuntime, installPtcToolRuntime } from '../../support/tool-runtime.ts'
+
+type RosterRow = LegacyTeamMemberView & { model?: string; diagnostics: string[] }
 
 const cleanups: Array<() => Promise<unknown>> = []
 afterEach(async () => {
@@ -22,7 +26,7 @@ class RosterPtcRuntime extends PtcRuntime {
   }
   async run(request: PtcRunRequest): Promise<PtcRunResult> {
     const value = await request.bindings[0]!.functions.list_agents!({})
-    return { logs: [], value }
+    return { output: [{ type: 'text', text: JSON.stringify(value) }], value }
   }
 }
 
@@ -41,12 +45,17 @@ const memberSchema = {
 async function harness(mode: 'native' | 'ptc' = 'native', project = true) {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
-  await ctx.plugin(ToolRuntime, { mode })
-  if (mode === 'ptc') await ctx.plugin(RosterPtcRuntime)
-  ctx.provide('workingDirectory', { ensure: async () => process.cwd() } as never)
+  if (mode === 'ptc') {
+    await ctx.plugin(RosterPtcRuntime)
+    await installPtcToolRuntime(ctx)
+  } else {
+    await installNativeToolRuntime(ctx)
+  }
+  ctx.provide('workingDirectory', { ensure: async () => process.cwd(), get: () => process.cwd() } as never)
   const agent = { id: 'lead', ctx, session: { append: vi.fn(), header: { cwd: process.cwd() } } } as unknown as Agent
-  const rows: TeamMemberView[] = [
+  const rows: RosterRow[] = [
     { id: 'lead' as never, name: 'lead', role: 'lead', status: 'inactive', model: 'lead-model', diagnostics: [] },
     { id: 'child' as never, name: 'worker', role: 'teammate', status: 'inactive', model: 'model-a', diagnostics: [] },
   ]
@@ -90,14 +99,14 @@ async function harness(mode: 'native' | 'ptc' = 'native', project = true) {
     }),
   )
   const invoke = (name = mode === 'ptc' ? RUN_CODE_NAME : 'list_agents', args = {}) =>
-    ctx.tools.execute({
+    executeSingleToolCall(ctx.tools, {
+      callId: 'model-facts',
       name,
       arguments:
         name === RUN_CODE_NAME
           ? { code: 'return await tools.list_agents({})', description: 'Read current Team member model facts' }
           : args,
       agent,
-      callId: ToolCallId('model-facts'),
       signal: new AbortController().signal,
     })
   return { ctx, agent, rows, membership, readModel, execute, invoke, projectFiber }
@@ -121,7 +130,7 @@ describe('native Team model facts', () => {
       const result = await invoke()
       if (result.isError) throw result.error
       expect(result.isError).toBe(false)
-      const values = mode === 'ptc' ? (result.value as { result: unknown }).result : result.value
+      const values = mode === 'ptc' ? JSON.parse((result.value as { logs: string[] }).logs[0] ?? 'null') : result.value
       expect(values).toEqual(expect.arrayContaining([expect.objectContaining({ target: 'worker', model: 'model-b' })]))
       expect(result.content).toEqual([expect.objectContaining({ text: expect.stringMatching(/"model":\s*"model-b"/) })])
       expect(rows[1]?.model).toBe('model-a')
@@ -232,11 +241,13 @@ describe('native Team model facts', () => {
     const session = { requestHeader: () => ({ config: { provider: 'acp-demo', model: 'model-a' } }) }
     const sessions = { get: vi.fn(() => session as never) }
     ctx.provide('sessions', sessions as never)
+    const modelProjection = {
+      lastUsed: { provider: 'acp-demo', model: 'model-b' },
+      pending: { provider: 'acp-demo', model: 'model-c' },
+    }
     ctx.provide('sessionProjections', {
-      stateOf: () => ({
-        lastUsed: { provider: 'acp-demo', model: 'model-b' },
-        pending: { provider: 'acp-demo', model: 'model-c' },
-      }),
+      snapshot: () => ({ values: { modelSelection: modelProjection } }),
+      stateOf: () => modelProjection,
     } as never)
     expect(await readMemberRequestModel(ctx, 'child', 'acp-demo')).toBe('model-b')
     sessions.get.mockReturnValue(undefined as never)

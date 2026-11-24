@@ -295,6 +295,8 @@ describe('real Cordis ACP composition settings lifecycle', () => {
     const liveSessions = new Map<
       string,
       {
+        seq: number
+        snapshotEvents: () => readonly unknown[]
         header: { origin?: string; parentSession?: string }
         facts: unknown
         permissions: unknown
@@ -462,6 +464,9 @@ describe('real Cordis ACP composition settings lifecycle', () => {
     // session ownership, and live Team membership (not a bridge callback stub).
     const addSession = (id: string, parentSession?: string): void => {
       liveSessions.set(id, {
+        // 0.2.3's projection snapshot folds from the Session sequence.
+        seq: 0,
+        snapshotEvents: () => [],
         header: { ...(parentSession === undefined ? { origin: 'native' } : { parentSession }) },
         facts: {},
         permissions: {},
@@ -489,6 +494,8 @@ describe('real Cordis ACP composition settings lifecycle', () => {
     const teammate = liveAgents.get('policy-member') ?? { id: 'policy-member', options: { provider: 'acp-codex' } }
     liveAgents.set(teammate.id, teammate)
     liveSessions.set(teammate.id, {
+      seq: 0,
+      snapshotEvents: () => [],
       header: { origin: 'subagent', parentSession: lead.id },
       facts: {},
       permissions: {},

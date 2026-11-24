@@ -12,7 +12,7 @@ import {
   focusWithoutRing,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { GlobalStandardProps, HostObservable, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { RemoteStreamFactory } from '@deepseek-ai/dsh-api-gateway/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { TeamMemberPhase, TeamProjection } from './team-projection-types.ts'

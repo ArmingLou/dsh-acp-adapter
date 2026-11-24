@@ -92,15 +92,26 @@ export function externalAgentPermissionQuestions(
             (zh ? '子 Agent' : 'Subagent'),
         }
       })
-      const current = () =>
-        getAgent() === child &&
-        child.status === 'running' &&
-        agents.get(root.id) === root &&
-        chain.every((agent, index) => {
-          if (agents.get(agent.id) !== agent) return false
-          if (index === 0) return true
-          return parentOfId.get(String(agent.id)) === String(chain[index - 1]!.id)
-        })
+      // Ownership can move while the human reads the question; the subagent
+      // service is the live authority, so re-read it instead of trusting the
+      // chain captured when the ask began.
+      const current = () => {
+        try {
+          if (subagents.rootOf(child) !== root) return false
+        } catch {
+          return false
+        }
+        return (
+          getAgent() === child &&
+          child.status === 'running' &&
+          agents.get(root.id) === root &&
+          chain.every((agent, index) => {
+            if (agents.get(agent.id) !== agent) return false
+            if (index === 0) return true
+            return parentOfId.get(String(agent.id)) === String(chain[index - 1]!.id)
+          })
+        )
+      }
       if (!current()) throw new ExternalPermissionQuestionError('ASK_ABORTED')
 
       const lifetime = new AbortController()

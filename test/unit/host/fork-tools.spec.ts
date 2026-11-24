@@ -4,11 +4,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import { installAcpForkTools } from '../../../src/host/composition/fork-tools.ts'
+import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { installNativeToolRuntime, installPtcToolRuntime } from '../../support/tool-runtime.ts'
 
 const contexts: Context[] = []
 afterEach(async () => {
@@ -18,7 +19,7 @@ afterEach(async () => {
 class ForkTestPtcRuntime extends PtcRuntime {
   readonly language = 'typescript'
   readonly isolation = 'fake'
-  behavior: (request: PtcRunRequest) => Promise<PtcRunResult> = async () => ({ logs: [] })
+  behavior: (request: PtcRunRequest) => Promise<PtcRunResult> = async () => ({ output: [] })
   resolve(request: PtcRunRequest): PtcRunSpec {
     return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 1_000 }
   }
@@ -33,7 +34,6 @@ async function harness(mode: 'native' | 'ptc' = 'native') {
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
-  await ctx.plugin(ToolRuntime, { mode })
   if (mode === 'ptc') {
     ctx.provide('workingDirectory', {
       defaultDirectory: process.cwd(),
@@ -41,6 +41,9 @@ async function harness(mode: 'native' | 'ptc' = 'native') {
       ensure: async () => process.cwd(),
     })
     await ctx.plugin(ForkTestPtcRuntime)
+    await installPtcToolRuntime(ctx)
+  } else {
+    await installNativeToolRuntime(ctx)
   }
   const activeAgents = new Map<SessionId, Agent>()
   ctx.provide('agents', { list: () => [...activeAgents.values()] })
@@ -94,8 +97,8 @@ async function harness(mode: 'native' | 'ptc' = 'native') {
     owner.session.append('turn/start', { turn: 2 })
   }
   const execute = (owner: Agent, name: string, args = {}) =>
-    ctx.tools.execute({
-      callId: ToolCallId(`${name}-call`),
+    executeSingleToolCall(ctx.tools, {
+      callId: `${name}-call`,
       name,
       arguments: args,
       agent: owner,
@@ -194,14 +197,14 @@ describe('ACP fork tool admission', () => {
       await expect(
         request.bindings[0]!.functions.subagent_fork!({ provider: 'deepseek', model: 'native' }),
       ).resolves.toBe('created')
-      return { logs: [], value: 'checked' }
+      return { output: [{ type: 'text', text: 'checked' }], value: 'checked' }
     }
     const result = await h.execute(acp, 'run_code', {
       code: 'await tools.subagent_fork({ provider: "deepseek", model: "native" })',
       description: 'Check fork target admission',
     })
     expect(result.isError).toBe(false)
-    expect(result.value).toEqual({ logs: [], result: 'checked' })
+    expect(result.value).toEqual({ logs: ['checked'] })
     expect(h.bodies.subagent_fork).toHaveBeenCalledOnce()
   })
 })

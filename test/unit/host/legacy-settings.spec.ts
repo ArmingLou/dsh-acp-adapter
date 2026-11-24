@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile, rename, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
 import { readLegacyAcpSettings } from '../../../src/host/composition/legacy-settings.ts'
 
 it('reads both sides of the native import rename without rewriting the old configuration', async () => {
@@ -71,6 +72,7 @@ it('imports once per installed profile and respects an explicit empty Agent map'
             disposed = fn()
           },
           root: { loader: { await: async () => {} } },
+          [Context.root]: { loader: { await: async () => {} } },
           profileContext: { home, dir: profile },
           configEditor: { edit },
           logger: { error: errors },

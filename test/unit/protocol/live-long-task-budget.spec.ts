@@ -1,8 +1,10 @@
 import { expect, it, vi } from 'vitest'
 import { Context as CordisContext } from '@deepseek-ai/cordis'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 import {
   admitLongTaskTool,
   createLongTaskBudget,
@@ -45,8 +47,9 @@ it('allows two successful identical side effects and rejects the next attempt', 
 
 it('reserves repeat-effect allowance before concurrent Host tool bodies start', async () => {
   const ctx = new CordisContext()
+  await ctx.plugin(SessionProjectionRegistry)
   const systemPromptFiber = await ctx.plugin(SystemPrompt, {})
-  const runtime = await ctx.plugin(ToolRuntime)
+  const runtime = await installNativeToolRuntime(ctx)
   const budget = createLongTaskBudget()
   let bodyCalls = 0
   let errorResults = 0
@@ -85,9 +88,9 @@ it('reserves repeat-effect allowance before concurrent Host tool bodies start', 
   })
   try {
     const calls = Array.from({ length: 3 }, (_, index) =>
-      ctx.tools.execute({
+      executeSingleToolCall(ctx.tools, {
         signal: new AbortController().signal,
-        callId: ToolCallId(`parallel-${index}`),
+        callId: `parallel-${index}`,
         name: 'bash',
         arguments: { command: 'same side effect' },
         agent: { id: 'lead-session', options: { provider: 'acp-devin' } } as never,

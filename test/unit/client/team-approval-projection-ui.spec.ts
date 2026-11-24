@@ -42,7 +42,7 @@ vi.mock('react', () => ({
 import { AcpTeamApprovals } from '../../../src/client/ui/AcpTeamApprovals.ts'
 import type { AcpApprovalChildView } from '../../../src/client/data/acp-remote.ts'
 import type { TeamProjection } from '../../../src/client/ui/team-projection-types.ts'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
 const sid = (value: string) => value as SessionId
@@ -63,9 +63,9 @@ function statusSnapshot(entries: readonly (readonly [string, ReturnType<typeof p
   return new Map(
     entries.map(([id, interaction]) => [
       sid(id),
-      { running: false, pendingInteraction: interaction, completionUnread: false },
+      { running: false, pendingInteraction: interaction, completionUnread: false, completionFailed: false },
     ]),
-  ) as never
+  )
 }
 function projection(
   members: readonly { id: string; name: string; role: 'lead' | 'teammate'; phase: 'active' }[],

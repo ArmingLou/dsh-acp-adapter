@@ -3,15 +3,15 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import ApprovalService, { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import { installLiveTeamApprovalPolicy } from '../../e2e/live-team-approval-policy.ts'
+import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 
 // Run the published native bash escalation implementation. The shell executor
 // alone is a recorder, so no process/model/browser or host artifact is needed.
@@ -37,7 +37,7 @@ async function fixture() {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access' })
-  await ctx.plugin(ToolRuntime)
+  await installNativeToolRuntime(ctx)
   await ctx.plugin(ApprovalService, { policy: 'ask' })
   const executed: { command: string; sandboxPolicy: { mode: string } }[] = []
   const shell = {
@@ -65,7 +65,7 @@ async function fixture() {
   }
   ctx.provide('shell', shell as never)
   ctx.provide('shellEnv', { collect: () => ({}) } as never)
-  ctx.provide('workingDirectory', { ensure: async () => process.cwd() } as never)
+  ctx.provide('workingDirectory', { ensure: async () => process.cwd(), get: () => process.cwd() } as never)
   await ctx.plugin(NativeBash, { enableRunInBackground: false })
   function agent(id: string): Agent {
     const session = Session.create(SessionId(id))
@@ -80,14 +80,16 @@ async function fixture() {
       candidate === member
         ? { role: 'teammate', root: lead, name: 'permission-review' }
         : { role: 'lead', root: candidate, name: 'lead' },
+    // The production compatibility seam requires both roster reads.
+    listMembers: () => [],
   } as never)
   const install = () => installLiveTeamApprovalPolicy(ctx, { lead, memberName: 'permission-review', command, token })
   const announce = (candidate = member) => ctx.serial('agent/created', { agent: candidate, source: 'startup' })
   const call = (candidate: Agent, callArgs: unknown = args, callId = 'native-bash') =>
-    ctx.tools.execute({
+    executeSingleToolCall(ctx.tools, {
+      callId,
       name: 'bash',
       arguments: callArgs,
-      callId: ToolCallId(callId),
       agent: candidate,
       signal: new AbortController().signal,
     })

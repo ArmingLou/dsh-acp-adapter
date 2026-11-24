@@ -39,6 +39,33 @@ async function fixture() {
     register: () => () => {},
     snapshot: (session: Agent['session']) => ({ values: facts.get(session.id) }),
   } as never)
+  // 0.2.3 routes external permission questions through the subagent tree.
+  ctx.provide('subagents', {
+    rootOf: (agent: Agent) => {
+      let cursor = agent
+      const seen = new Set<string>()
+      while (owners.get(cursor.id) !== undefined) {
+        if (seen.has(cursor.id)) throw new Error('cyclic subagent ownership')
+        seen.add(cursor.id)
+        cursor = owners.get(cursor.id)!
+      }
+      return cursor
+    },
+    listDescendants: (rootId: string) => {
+      const descendants: Array<{ id: string; parentId: string }> = []
+      for (const [id, parent] of owners) {
+        let cursor: Agent | undefined = parent
+        const seen = new Set<string>()
+        while (cursor !== undefined && cursor.id !== rootId) {
+          if (seen.has(cursor.id)) break
+          seen.add(cursor.id)
+          cursor = owners.get(cursor.id)
+        }
+        if (cursor?.id === rootId) descendants.push({ id, parentId: parent.id })
+      }
+      return descendants
+    },
+  } as never)
   await ctx.plugin(NativeQuestions.default)
   const native = ctx.get('userQuestions') as unknown as AcpNativeUserQuestionService
   const add = (id: string, parent?: Agent): Agent => {
@@ -281,17 +308,18 @@ describe('external permission root presentation', () => {
     })
   })
 
-  it('leaves an independent runtime root on its own native question surface despite persisted ancestry', async () => {
+  it('refuses a detached child whose durable Session still records subagent origin', async () => {
     const f = await fixture()
+    // 0.2.3's native surface keys human interaction on the committed origin,
+    // not on runtime ownership: detaching the runtime edge no longer makes a
+    // subagent-origin Session askable.
     f.owners.delete(f.child.id)
-    const ask = vi.fn(async (request: Parameters<AcpNativeUserQuestionService['ask']>[0]) => {
-      expect(request.agent).toBe(f.child)
-      expect(request.questions).toEqual([question])
-      return { answers: [] }
-    })
+    const ask = vi.fn()
     f.ctx.on('user-questions/request', ask as never)
-    await f.presenter().ask({ agent: f.child, questions: [question] })
-    expect(ask).toHaveBeenCalledOnce()
+    await expect(f.presenter().ask({ agent: f.child, questions: [question] })).rejects.toMatchObject({
+      code: 'DELEGATED_CALLER',
+    })
+    expect(ask).not.toHaveBeenCalled()
   })
 
   it.each(['observed', 'inherited', 'ordinary', 'missing-descriptor', 'cycle'] as const)(
@@ -359,7 +387,9 @@ describe('external permission root presentation', () => {
     const child = f.presenter().ask({ agent: f.child, questions: [{ ...question, id: 'child' }] })
     const other = f.presenter(second).ask({ agent: second, questions: [{ ...question, id: 'second' }] })
     const root = f.native.ask({ agent: f.root, questions: [{ ...question, id: 'root' }] })
-    expect([...waiting.keys()]).toEqual(['child', 'second', 'root'])
+    // 0.2.3 resolves the subagent tree asynchronously before asking, so let the
+    // three asks reach the native surface before inspecting the queue.
+    await vi.waitFor(() => expect(new Set(waiting.keys())).toEqual(new Set(['child', 'second', 'root'])))
     expect(waiting.get('root')?.request.questions[0]?.question).toBe('Choose scope')
     for (const [id, entry] of waiting)
       entry.done.resolve({ answers: [{ id, selected: [id === 'second' ? 'Once' : 'Session'] }] })

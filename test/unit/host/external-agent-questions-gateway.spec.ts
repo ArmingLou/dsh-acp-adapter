@@ -52,6 +52,10 @@ it('keeps child details owner-only and re-delivers the same native wait after a 
     register: () => () => {},
     snapshot: () => ({ values: { subagent: { seq: 1, label: 'Private child' } } }),
   } as never)
+  ctx.provide('subagents', {
+    rootOf: (agent: Agent) => (agent === child ? root : agent),
+    listDescendants: (rootId: string) => (rootId === 'root' ? [{ id: 'child', parentId: 'root' }] : []),
+  } as never)
   let rpc: ((endpoint: string, payload: unknown, signal: AbortSignal, peer: PeerScope) => Promise<unknown>) | undefined
   ctx.provide('connection', {
     rpc: {

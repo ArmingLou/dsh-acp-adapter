@@ -38,6 +38,28 @@ export function readSessionFacts(ctx: Context, session: Session): SessionFacts {
   return state
 }
 
+/**
+ * Read whether a turn is still open, tolerating a disposed projection registry.
+ *
+ * A parent flush accepted before composition teardown can outlive the
+ * projection registration: the host may dispose the registry first, while the
+ * Session log is still the durable source. Folding the two turn lifecycle
+ * events gives the same answer as the projection's `turnOpen` (a turn is open
+ * from `turn/start` until the next `turn/end`).
+ */
+export function readTurnOpen(ctx: Context, session: Session): boolean {
+  try {
+    return readSessionFacts(ctx, session).turnOpen
+  } catch {
+    const events = session.snapshotEvents()
+    for (let index = events.length - 1; index >= 0; index--) {
+      if (events[index]!.type === 'turn/start') return true
+      if (events[index]!.type === 'turn/end') return false
+    }
+    return false
+  }
+}
+
 /** Accessors always read the host's current cut, including after a policy append. */
 export function acpSessionView(ctx: Context, session: Session | undefined): SessionLike | undefined {
   if (session === undefined) return undefined
