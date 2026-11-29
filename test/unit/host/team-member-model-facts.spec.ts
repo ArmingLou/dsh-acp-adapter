@@ -130,7 +130,10 @@ describe('native Team model facts', () => {
       const result = await invoke()
       if (result.isError) throw result.error
       expect(result.isError).toBe(false)
-      const values = mode === 'ptc' ? JSON.parse((result.value as { logs: string[] }).logs[0] ?? 'null') : result.value
+      // 0.2.3-alpha.3's PTC binding transports the canonical value beside the
+      // rendered text (`{ value, text }`); the fixture-era shape was the bare value.
+      const raw = mode === 'ptc' ? JSON.parse((result.value as { logs: string[] }).logs[0] ?? 'null') : result.value
+      const values = raw !== null && typeof raw === 'object' && 'value' in raw ? (raw as { value: unknown }).value : raw
       expect(values).toEqual(expect.arrayContaining([expect.objectContaining({ target: 'worker', model: 'model-b' })]))
       expect(result.content).toEqual([expect.objectContaining({ text: expect.stringMatching(/"model":\s*"model-b"/) })])
       expect(rows[1]?.model).toBe('model-a')

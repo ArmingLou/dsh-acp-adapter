@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 在 test/build/typecheck 前校验发布工具链。
-// engines 与 DSH 0.2.3-alpha.2 对齐（^24.22.3 || >=26.13.1，见 package.json）；
+// engines 与 DSH 0.2.3-alpha.3 对齐（^24.22.3 || >=26.13.1，见 package.json）；
 // 开发与真实 E2E 固定 .nvmrc = 26.13.1；pnpm 由调用环境提供。
 // DSH 0.2.3-alpha.1 起不再支持 Node 22，24.x 需要 24.22.3 以上，26.x 需要 26.13.1 以上。
 import { readFileSync } from 'node:fs'

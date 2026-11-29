@@ -376,17 +376,28 @@ function bridgeDefinitions(ctx: Context, sessionId: string, schemas: readonly To
   const definitions = new Map<string, ToolDefinition>()
   // Use the same scoped registry as native execution. No independent tool list:
   // plugin registration, scoped shadows and restrictions remain owned by DSH.
-  for (const schema of tools.schemas(agent).sort((left, right) => left.name.localeCompare(right.name))) {
+  // 0.2.3-alpha.3 replaced `ToolsService.schemas()` with the registry's
+  // `getAll()`: the selected root's entries, which are the same definitions the
+  // step declares (a PTC root lists only its program entry, as before).
+  // `getAll()` throws `ToolRegistryUnavailableError` while no root registry is
+  // loaded; this probe then reports "no bridge" instead of failing the caller.
+  let entries: readonly ToolDefinition[]
+  try {
+    entries = tools.getAll(agent)
+  } catch {
+    return undefined
+  }
+  for (const schema of [...entries].sort((left, right) => left.name.localeCompare(right.name))) {
     const visibleSchema = visible.get(schema.name)
     if (visibleSchema === undefined || duplicates.has(schema.name)) continue
     const definition = tools.get(schema.name, agent)
     if (definition !== undefined) definitions.set(schema.name, definition)
   }
   // 0.2.3 moved the PTC transport's run_code out of the registered registry: it
-  // is executor-owned, so tools.schemas() never lists it while the Agent's
-  // assembled schemas do. The bridge still has to advertise (and dispatch) it,
-  // so give the assembled reserved transport a definition-shaped identity and
-  // let the executor handle the call; only that reserved name is synthesized.
+  // is executor-owned, so the root lists only its program entry while the
+  // Agent's assembled schemas carry it. The bridge still has to advertise (and
+  // dispatch) it, so give the assembled reserved transport a definition-shaped
+  // identity and let the executor handle the call; only that name is synthesized.
   let runCode: ToolDefinition | undefined
   const runCodeSchema = visible.get(RUN_CODE_NAME)
   if (runCodeSchema !== undefined && !definitions.has(RUN_CODE_NAME) && !duplicates.has(RUN_CODE_NAME)) {
@@ -1009,7 +1020,9 @@ export async function createDshToolBridge(
           releaseExecution = await executionScheduler.acquire(() => {
             // 0.2.2 removed ToolsService.executionMode; the executor pipeline
             // classifies a call by its resolved definition's own predicate.
-            const tool = tools.executable(definition.name, agent)
+            // 0.2.3-alpha.3 dropped `executable()`; `get()` resolves the same
+            // scoped definition, whose own predicate classifies the call.
+            const tool = tools.get(definition.name, agent)
             return tool?.isConcurrencySafe?.(args) === true ? 'parallel' : 'exclusive'
           }, dispatchSignal)
           if (
@@ -1110,52 +1123,30 @@ export async function createDshToolBridge(
             // 0.2.2 replaced the single-call ToolsService.execute with a batch
             // entry point; this bridge dispatches one call at a time.
             //
-            // 0.2.3-alpha.2 moved conditional registrations (`when`, e.g. the
-            // web_search/web_fetch rows) behind step admission: execute() without
-            // a ResolvedToolSet admits only unconditional registrations, so those
-            // tools fail as UNKNOWN_TOOL. Resolve the same admission the Agent's
-            // request context names, hand it to this one-call batch, and release
-            // it as soon as the batch settles.
-            // Outside a turn the Agent may expose only the durable session
-            // header (test harnesses, diagnostic callers) — never assume the
-            // request-header reader or options object is present.
-            // Test doubles and diagnostic hosts may implement only execute();
-            // step admission is an optimization for conditional registrations,
-            // so fall back to the plain batch when the host cannot resolve one.
-            const requestConfig = agent.session?.requestHeader?.()?.config
-            const resolver = tools.resolve?.bind(tools)
-            const toolSet =
-              resolver === undefined
-                ? undefined
-                : await resolver({
-                    agent,
-                    modelSelection: requestConfig ?? {
-                      provider: agent.options?.provider ?? '',
-                      model: agent.options?.model ?? '',
-                    },
-                    signal: bodySignal,
-                  })
+            // 0.2.3-alpha.3 removed `ToolsService.resolve()` and the
+            // `ResolvedToolSet` hand-off: a batch without `toolStep` admits the
+            // selected root's current entries (`root.getAll(agent)`), so the
+            // conditional registrations (`when`, e.g. web_search/web_fetch) that
+            // this bridge advertises stay admissible without a step snapshot.
+            // A capture would instead pin `declares()` identities to this
+            // prompt's moment and turn a mid-prompt `tools/change` into
+            // UNKNOWN_TOOL, which the bridge already handles by closing the lease.
             let outcome: ToolExecutionResult | undefined
-            try {
-              const settled = await agents.withInitiator(agent, () =>
-                tools.execute({
-                  calls: [
-                    {
-                      type: 'tool-call',
-                      id: hostCallId as never,
-                      name: definition.name,
-                      arguments: JSON.stringify(args),
-                    },
-                  ],
-                  agent,
-                  signal: bodySignal,
-                  ...(toolSet === undefined ? {} : { toolSet }),
-                }),
-              )
-              outcome = settled.results[0]?.result
-            } finally {
-              toolSet?.dispose()
-            }
+            const settled = await agents.withInitiator(agent, () =>
+              tools.execute({
+                calls: [
+                  {
+                    type: 'tool-call',
+                    id: hostCallId as never,
+                    name: definition.name,
+                    arguments: JSON.stringify(args),
+                  },
+                ],
+                agent,
+                signal: bodySignal,
+              }),
+            )
+            outcome = settled.results[0]?.result
             if (outcome === undefined) throw new Error('ACP_HOST_TOOL_BATCH_EMPTY')
             result = outcome
             if (toolErrorInfoCode(result.error) === TOOL_ABORTED_BEFORE_DISPATCH)

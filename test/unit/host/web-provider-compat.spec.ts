@@ -219,6 +219,9 @@ async function harness(baseSelection = false) {
       session,
       ctx,
       options: { provider: route, model: 'test-model' },
+      // 0.2.3-alpha.3 reads the durable model selection through `agent.model`
+      // (published conditional rows such as web_search classify per provider).
+      model: { current: () => ({ provider: route, model: 'test-model' }), select: () => {} },
       status: 'idle',
       inbox: { nextStep: [], nextTurn: [] },
       steer: vi.fn(),

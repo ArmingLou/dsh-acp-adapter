@@ -24,6 +24,7 @@ export function nativeOwner(props: NativeOwner): NativeOwner {
     cwd,
     openFile,
     inspectCall,
+    inspectRequest,
     forkAt,
     loadImage,
     turnProcess,
@@ -36,6 +37,10 @@ export function nativeOwner(props: NativeOwner): NativeOwner {
     cwd,
     openFile,
     inspectCall,
+    // 0.2.3-alpha.3 added the request-inspector owner next to `inspectCall`;
+    // the Chat seat supplies it for the containing Turn, and an ACP card keeps
+    // exactly the access its host row grants (absent when nothing is inspectable).
+    inspectRequest,
     forkAt,
     loadImage,
     turnProcess,

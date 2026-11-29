@@ -5,6 +5,7 @@ import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import { installAcpForkTools } from '../../../src/host/composition/fork-tools.ts'
@@ -124,7 +125,7 @@ describe('ACP fork tool admission', () => {
     await h.mount()
     const acp = await h.agent()
     h.completed(acp)
-    expect(h.ctx.tools.schemas(acp).map((tool) => tool.name)).toContain('subagent_fork')
+    expect(h.ctx.tools.getAll(acp).map((tool) => tool.name)).toContain('subagent_fork')
     expect((await h.ctx.systemPrompt.assemble({ scope: acp, agent: acp })).tools.map((tool) => tool.name)).toContain(
       'subagent_fork',
     )
@@ -173,7 +174,7 @@ describe('ACP fork tool admission', () => {
     h.completed(acp)
     h.removeFork()
     h.register('subagent_fork')
-    expect(h.ctx.tools.schemas(acp).map((tool) => tool.name)).toContain('subagent_fork')
+    expect(h.ctx.tools.getAll(acp).map((tool) => tool.name)).toContain('subagent_fork')
     const removeScoped = h.register('subagent_fork', acp.ctx)
     expect((await h.execute(acp, 'subagent_fork', { provider: 'acp-demo', model: 'test' })).isError).toBe(true)
     removeScoped()
@@ -185,7 +186,10 @@ describe('ACP fork tool admission', () => {
     await h.mount()
     const acp = await h.agent()
     h.completed(acp)
-    const assembly = await h.ctx.systemPrompt.assemble({ scope: acp, agent: acp })
+    // 0.2.3-alpha.3 scopes the program SDK section to the entries one model step
+    // declared, so assemble the same step the AgentLoop opens for the request.
+    const toolStep = ToolStep.capture(h.ctx.tools, acp)
+    const assembly = await h.ctx.systemPrompt.assemble({ scope: acp, agent: acp, toolStep })
     const sdk = assembly.sections.find((section) => section.name === 'tools:sdk')?.text
     expect(sdk).toContain('subagent_fork')
     const runtime = h.ctx.ptcRuntime as ForkTestPtcRuntime
@@ -215,7 +219,7 @@ describe('fork target route admission', () => {
     await h.mount()
     const acp = await h.agent()
     h.completed(acp)
-    expect(h.ctx.tools.schemas(acp).map((tool) => tool.name)).toContain('subagent_fork')
+    expect(h.ctx.tools.getAll(acp).map((tool) => tool.name)).toContain('subagent_fork')
     expect((await h.execute(acp, 'subagent_fork', { provider: 'deepseek', model: 'native' })).isError).toBe(false)
     expect(h.bodies.subagent_fork).toHaveBeenCalledOnce()
   })

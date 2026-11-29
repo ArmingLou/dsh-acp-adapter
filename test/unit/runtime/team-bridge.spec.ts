@@ -288,7 +288,9 @@ async function setup(
       withInitiator,
     },
     tools: {
-      schemas: (scope: unknown) =>
+      // 0.2.3-alpha.3 replaced `schemas()` with the registry's `getAll()`, which
+      // lists the selected root's entries (definitions, not bare schemas).
+      getAll: (scope: unknown) =>
         scope === agent ? [...definitions.values()].filter((definition) => !hidden.has(definition.name)) : [],
       get: (name: string, scope: unknown) => (scope === agent && !hidden.has(name) ? definitions.get(name) : undefined),
       execute: executeBatch,
@@ -622,7 +624,12 @@ describe('session-owned native Teams MCP bridge', () => {
     newPrompt.abort()
     lease.endPrompt()
     expect(
-      new ToolExecutionPipeline(dsh).executionMode({
+      // 0.2.3-alpha.3 made the pipeline take the registry lookup it classifies
+      // through; the native root answers `executionMode` exactly as dispatch does.
+      new ToolExecutionPipeline(dsh, {
+        get: (name, scope) => dsh.tools.get(name, scope),
+        reject: () => undefined,
+      }).executionMode({
         callId: 'mode-check' as never,
         name: 'work',
         arguments: { phase: 'exclusive' },
@@ -1572,7 +1579,7 @@ describe('session-owned native Teams MCP bridge', () => {
     hidden.add('present')
     expect(await createDshToolBridge(ctx, 'lead', {})).toBeUndefined()
     expect(definitions.has('present')).toBe(true)
-    expect((services.tools as { schemas(scope?: unknown): unknown[] }).schemas()).toEqual([])
+    expect((services.tools as { getAll(scope?: unknown): unknown[] }).getAll()).toEqual([])
   })
   it('leaves a same-name custom spawn tool unchanged outside a native Team', async () => {
     const { client, lease, tools, execute } = await setup(undefined, ['spawn_teammate'], false)

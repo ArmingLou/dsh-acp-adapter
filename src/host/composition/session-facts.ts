@@ -6,6 +6,7 @@ import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tool-todo'
+import { RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import {
   applySessionFact,
@@ -100,8 +101,25 @@ export function acpSessionView(ctx: Context, session: Session | undefined): Sess
     currentModelContextSnapshots: () => {
       const agent = ctx.get('agents', false)?.get(session.id)
       const tools = ctx.get('tools', false)
+      // 0.2.3-alpha.3 reads the selected root's entries through `getAll()` and
+      // throws `ToolRegistryUnavailableError` when the composition has no root
+      // registry (headless profiles, teardown, or a host that loads tools later).
+      // This is a snapshot probe, not a dispatch: `false` only drops the replayed
+      // Skill catalog, it never fails the caller.
+      //
+      // A native root lists the direct entries, so `skill` is the entry point. A
+      // program transport (PTC) deliberately lists only its `run_code` entry while
+      // still reaching every included registration from a program, so the absence
+      // of `skill` there does not prove the host withdrew it.
       const skillEntryPointAvailable =
-        agent !== undefined && tools?.schemas(agent).some((schema) => schema.name === 'skill') === true
+        agent !== undefined &&
+        (() => {
+          try {
+            return tools?.getAll(agent).some((entry) => entry.name === 'skill' || entry.name === RUN_CODE_NAME) === true
+          } catch {
+            return false
+          }
+        })()
       return currentModelContextSnapshots(session.deriveMessages(), skillEntryPointAvailable)
     },
     get permissions() {

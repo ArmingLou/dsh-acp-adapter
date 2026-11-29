@@ -4,6 +4,30 @@
 
 User-facing changes and upgrade notes. See [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for publication dates, exact installation instructions, and checksums. Historical entries were reconstructed from tag diffs; npm packages were not republished.
 
+## 0.2.1-rc.2.7
+
+### 中文
+
+- 兼容 DSH `0.2.3-alpha.3`：开发目标、peer 版本与 `engines.dsh` 一并升到该版本；Cordis 4.2、`cordis-plugin-group`/`cordis-plugin-loader`、`schemastery` 跟随宿主升到 `-alpha.2`。
+- 工具执行器层被宿主移除：`tools.schemas()` / `tools.executable()` / `tools.resolve()` / `ResolvedToolSet` 在 0.2.3-alpha.3 全都不存在，桥接改为从 `tools.getAll()` / `tools.get()` 读目录、直接用批次派发（不再持有并释放工具集），条件注册的 `web_search` / `web_fetch` 仍按当前注册表准入。
+- `getAll()` 在没有 root registry 的组合里会抛 `ToolRegistryUnavailableError`：目录探测与技能目录投影都按「无工具」处理，不再让探测异常冒泡到调用方。
+- 程序化传输（PTC）的 root 只列 `run_code` 一项，技能入口因此改按「`skill` 或 `run_code` 在列」判定，避免 PTC 会话丢掉技能目录。
+- 原生工具卡片转发 0.2.3-alpha.3 新增的必需属性 `inspectRequest`，与宿主 Chat 席位授予的检查权限保持一致。
+- slot 注册表（`SlotCore`）随宿主移到 `@deepseek-ai/dsh-client-ui-slots/client`，包根只剩空的 `apply`：单测改为执行随包发布的同一份源码。
+- `devin` 实时验证线所依赖的实验性 Agent Team（`listMembers`）在 0.2.3-alpha.3 已移除，该线现在明确以 `LIVE_LEGACY_AGENT_TEAM_UNAVAILABLE` 失败，等待按任务板 Team API 重做。
+- 无用户可见行为变化；升级后需重启 dsh 使新宿主类型/协议生效。
+
+### English
+
+- Compatible with DSH `0.2.3-alpha.3`: the development target, peer versions and `engines.dsh` now name that release, and Cordis 4.2, `cordis-plugin-group` / `cordis-plugin-loader` and `schemastery` follow the host to `-alpha.2`.
+- The host removed the tool executor layer: `tools.schemas()`, `tools.executable()`, `tools.resolve()` and `ResolvedToolSet` are gone, so the bridge reads its directory from `tools.getAll()` / `tools.get()` and dispatches the batch directly instead of holding and releasing a resolved set; conditionally registered `web_search` / `web_fetch` still admit against the current registry.
+- `getAll()` throws `ToolRegistryUnavailableError` in a composition without a root registry: both the directory probe and the skill-catalog projection treat that as "no tools" instead of letting the probe error reach the caller.
+- A program transport (PTC) lists only its `run_code` root entry, so the skill entry point is now read as "`skill` or `run_code` is listed", keeping the skill catalog on PTC sessions.
+- Native tool cards forward the new required `inspectRequest` owner, matching the inspection access the host Chat seat grants.
+- The slot registry (`SlotCore`) moved to `@deepseek-ai/dsh-client-ui-slots/client` with only an empty `apply` left at the package root: unit tests now execute the same shipped source.
+- The experimental Agent Team (`listMembers`) behind the `devin` live lane is gone in 0.2.3-alpha.3; that lane now fails explicitly with `LIVE_LEGACY_AGENT_TEAM_UNAVAILABLE` pending a re-design against the task-board Team API.
+- No user-visible behavior change; restart dsh after upgrading so the new host types/protocols take effect.
+
 ## 0.2.1-rc.2.6
 
 ### 中文
