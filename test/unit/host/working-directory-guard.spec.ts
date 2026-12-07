@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionToken, ToolGuard } from '@deepseek-ai/dsh-tools'
+import { detachedSession } from '../../support/session-factory.ts'
 import { installWorkingDirectoryGuard } from '../../../src/host/composition/working-directory-guard.ts'
 
 const contexts: Context[] = []
@@ -54,7 +54,7 @@ function harness(denial: string | undefined = 'ACP_WORKING_DIRECTORY_UNSUPPORTED
 }
 
 function execution(name: string, args: unknown, provider = 'acp-demo', withHeader = true): ToolExecution {
-  const session = Session.create(SessionId('guard-session'))
+  const session = detachedSession('guard-session')
   if (withHeader)
     session.append('request/header', {
       header: { config: { provider, model: 'fixture-model' } },

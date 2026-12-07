@@ -462,7 +462,7 @@ async function registerUi(ctx: ClientContext): Promise<void> {
           ownsRoute: managedRoutes.owns,
           feedback,
           getDefaultProvider: async () => {
-            const result = await ctx.remote.session.modelCatalog()
+            const result = await ctx.remote.models.catalog()
             return result.ok ? result.value.default.provider : undefined
           },
           watchDefaultProvider: (changed) => {

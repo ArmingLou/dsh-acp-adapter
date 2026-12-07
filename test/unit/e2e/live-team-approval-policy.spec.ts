@@ -3,9 +3,9 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { detachedSession } from '../../support/session-factory.ts'
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import ApprovalService, { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
@@ -68,7 +68,7 @@ async function fixture() {
   ctx.provide('workingDirectory', { ensure: async () => process.cwd(), get: () => process.cwd() } as never)
   await ctx.plugin(NativeBash, { enableRunInBackground: false })
   function agent(id: string): Agent {
-    const session = Session.create(SessionId(id))
+    const session = detachedSession(id)
     session.append('turn/start', { turn: 1 })
     return { id: session.id, session, ctx, options: { provider: 'fixture' } } as unknown as Agent
   }

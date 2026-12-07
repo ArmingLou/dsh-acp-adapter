@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
@@ -9,6 +8,7 @@ import { externalAgentApproval } from '../../../src/host/composition/external-ag
 import { createAcpNativePermissionHandler } from '../../../src/domain/policy/permissions.ts'
 import type { AcpPermissionAuditRecord } from '../../../src/domain/policy/permissions.ts'
 import type { AcpNativeUserQuestionService } from '../../../src/domain/policy/elicitation.ts'
+import { detachedSession } from '../../support/session-factory.ts'
 import type * as acp from '@agentclientprotocol/sdk'
 
 async function fixture() {
@@ -16,11 +16,11 @@ async function fixture() {
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SandboxPolicyService, { mode: 'read-only' })
   await ctx.plugin(ApprovalService, { policy: 'ask' })
-  const session = Session.create(SessionId('external-approval'))
+  const session = detachedSession('external-approval')
   session.append('turn/start', { turn: 1 })
   session.append('sandbox/mode', { mode: 'workspace-write', source: 'delegation' })
   session.append('approval/policy', { policy: 'never', source: 'delegation' })
-  const agent = { id: session.id, session, ctx, status: 'running' } as Agent
+  const agent = { id: session.id, session, ctx, status: 'running' } as unknown as Agent
   let live: Agent | undefined = agent
   return {
     ctx,
@@ -167,9 +167,9 @@ it('uses the same external approval path for configured and session-level never'
   // be mounted for the service to activate and expose `ctx.approval`.
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(ApprovalService, { policy: 'never' })
-  const session = Session.create(SessionId('configured-never'))
+  const session = detachedSession('configured-never')
   session.append('turn/start', { turn: 1 })
-  const agent = { id: session.id, session, ctx, status: 'running' } as Agent
+  const agent = { id: session.id, session, ctx, status: 'running' } as unknown as Agent
   const answer = vi.fn(async () => 'allowed-once' as const)
   ctx.on('approval/request', answer)
   try {

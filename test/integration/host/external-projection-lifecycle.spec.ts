@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
-import { Session, SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import type { SessionHeader, SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionAlreadyExistsError, type SessionHandle } from '@deepseek-ai/dsh-session-persistence'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -13,6 +13,7 @@ import { installInstalledProfileRegistry } from '../../../src/host/composition/i
 import type { AcpProfileAdapter } from '../../../src/host/composition/profile-adapter.ts'
 import { ExternalSubagentProjector } from '../../../src/host/subagent/external-projector.ts'
 import * as Sidecar from '../../../src/persistence/sidecar.ts'
+import { detachedSession } from '../../support/session-factory.ts'
 
 const roots: string[] = []
 const contexts: Context[] = []
@@ -40,7 +41,7 @@ async function fixture(repair = false, catalogBarrier = false) {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(SessionProjectionRegistry)
-  const parent = Session.create(SessionId('parent'), [], {
+  const parent = detachedSession('parent', [], {
     version: SESSION_FORMAT_VERSION,
     id: SessionId('parent'),
     createdAt: 1,

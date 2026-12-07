@@ -1,8 +1,8 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import ApprovalService, { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
+import { detachedSession } from '../../support/session-factory.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,10 +26,10 @@ it.each(['allowed-once', 'rejected', 'cancelled'] as const)(
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(ApprovalService, { policy: 'ask' })
       ctx.provide('dshHomePath', (() => root) as never)
-      const session = Session.create(SessionId('child'))
+      const session = detachedSession('child')
       session.append('turn/start', { turn: 1 })
       setApprovalPolicy(session, 'never')
-      const agent = { id: session.id, session, ctx, status: 'running' } as Agent
+      const agent = { id: session.id, session, ctx, status: 'running' } as unknown as Agent
       const host = { ctx }
       const observations: ExternalApprovalObservation[] = []
       const answer = vi.fn(async () => {

@@ -4,8 +4,9 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId, Session } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
@@ -15,6 +16,8 @@ import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import { AcpProfileAdapter, type AcpProfileRuntime } from '../../../src/host/composition/profile-adapter.ts'
 import { acpExecutionProjection, acpSessionView } from '../../../src/host/composition/session-facts.ts'
 import { createAcpSidecar } from '../../../src/persistence/sidecar.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
+import { detachedSession } from '../../support/session-factory.ts'
 
 const cleanup: Array<() => Promise<unknown> | void> = []
 afterEach(async () => {
@@ -34,6 +37,7 @@ async function harness(cancelAt = 1, emitText = true, atomicSteering = false) {
   cleanup.push(() => ctx.fiber.dispose())
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(LocalFileSystem, { cwd: root })
@@ -168,7 +172,7 @@ describe('remote cancellation through the published native AgentLoop', () => {
     expect(messages).toHaveLength(2)
     expect(messages[0]).toEqual(firstMessage)
     expect(messages[1]).toMatchObject({ data: { interrupted: true } })
-    const restored = Session.create(
+    const restored = detachedSession(
       h.session.id,
       JSON.parse(JSON.stringify(h.session.snapshotEvents())),
       h.session.header,
@@ -203,7 +207,7 @@ describe('remote cancellation through the published native AgentLoop', () => {
             ),
         ),
     ).toBe(true)
-    const restored = Session.create(h.session.id, JSON.parse(JSON.stringify(events)), h.session.header)
+    const restored = detachedSession(h.session.id, JSON.parse(JSON.stringify(events)), h.session.header)
     expect(restored.deriveMessages()).toEqual(h.session.deriveMessages())
     expect(messages[0]).toMatchObject({
       data: {

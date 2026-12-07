@@ -5,11 +5,13 @@ import { join } from 'node:path'
 import { Context, Service, type Fiber } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { createAcpSidecar, type AcpBindingData } from '../../../src/persistence/sidecar.ts'
 import { acpExecutionProjection } from '../../../src/host/composition/session-facts.ts'
@@ -69,6 +71,7 @@ async function setup(residual: ResidualBinding) {
   })
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   await installNativeToolRuntime(ctx)
@@ -97,7 +100,7 @@ async function setup(residual: ResidualBinding) {
   ctx.provide('attachments', { imageLimits: {} } as never)
   ctx.provide('fs', {} as never)
   ctx.provide('typertGateway', {} as never)
-  const controller = new SessionController(ctx, { nativeOpen: false } as never)
+  const controller = new SessionController(ctx, {} as never)
   await controller[Service.init]?.call(controller)
   const llm = new LocalAdapter()
   ctx.llm.registerAdapter(['acp-old', 'deepseek', 'acp-child'], llm)

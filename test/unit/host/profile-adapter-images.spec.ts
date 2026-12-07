@@ -9,10 +9,10 @@ import {
 } from '@deepseek-ai/dsh-attachment'
 import LlmRuntime, { createUserMessage, markAgentLoopRequest, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import { detachedSession } from '../../support/session-factory.ts'
 import { AcpProfileAdapter } from '../../../src/host/composition/profile-adapter.ts'
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
 import type { AcpSidecar } from '../../../src/persistence/sidecar.ts'
@@ -165,7 +165,7 @@ async function harness() {
     imageSupported: boolean | undefined,
     content: ContentBlock[] = [{ type: 'text', text: 'Begin' }],
   ) => {
-    const session = Session.create(SessionId(id))
+    const session = detachedSession(id)
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 0 })
     const message = createUserMessage({ source: { kind: 'user' }, content })

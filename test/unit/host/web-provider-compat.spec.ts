@@ -3,10 +3,12 @@ import { Context, Service, type Plugin } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
+import { createStoredSession } from '../../support/session-factory.ts'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as webApi from '@deepseek-ai/dsh-web-deepseek-api'
 import * as toolWeb from '@deepseek-ai/dsh-tool-web'
@@ -158,6 +160,7 @@ async function harness(baseSelection = false) {
   cleanup.push(() => ctx.fiber.dispose())
   await ctx.plugin(Loader)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
@@ -200,7 +203,7 @@ async function harness(baseSelection = false) {
   await ctx.plugin(toolWeb, {})
 
   async function connect(id: string, question: string, route = 'acp-test') {
-    const session = ctx.sessions.create(SessionId(id))
+    const session = await createStoredSession(ctx, id)
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('request/context', { provider: route, model: 'test-model' })

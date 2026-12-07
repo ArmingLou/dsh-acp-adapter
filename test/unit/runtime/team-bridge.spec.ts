@@ -9,8 +9,8 @@ import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { PtcRunRequest, PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { RequestPermissionRequest, CreateElicitationRequest } from '@agentclientprotocol/sdk'
 import { fileURLToPath } from 'node:url'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
@@ -23,6 +23,7 @@ import { installLiveDiagnosticTrace } from '../../../src/contract/live-diagnosti
 import type { LiveDiagnosticEvent } from '../../../src/contract/live-diagnostic-trace.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
 import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { detachedSession, restoredSession } from '../../support/session-factory.ts'
 import { installNativeToolRuntime, installPtcToolRuntime } from '../../support/tool-runtime.ts'
 
 const cleanup: Array<() => Promise<unknown>> = []
@@ -44,7 +45,7 @@ function withInitiator<T>(_agent: unknown, operation: () => T): T {
 }
 
 function createFeedbackSession(source: unknown = { kind: 'user' }): Session {
-  const session = Session.create(SessionId('lead'))
+  const session = detachedSession('lead')
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append(
@@ -61,9 +62,9 @@ function restoreFeedbackSession(
   header: Session['header'] = source.header,
   eventState: 'detached' | 'shared-frozen' = 'shared-frozen',
 ): Session {
-  return Session.fromRestore(
-    SessionId('lead'),
-    events as Parameters<typeof Session.fromRestore>[1],
+  return restoredSession(
+    'lead',
+    events as readonly SessionEvent[],
     header,
     source.inheritedEventCount,
     eventState,

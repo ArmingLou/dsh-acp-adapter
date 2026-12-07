@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
@@ -10,6 +11,8 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import { installAcpForkTools } from '../../../src/host/composition/fork-tools.ts'
 import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
+import { createStoredSession } from '../../support/session-factory.ts'
 import { installNativeToolRuntime, installPtcToolRuntime } from '../../support/tool-runtime.ts'
 
 const contexts: Context[] = []
@@ -33,6 +36,7 @@ async function harness(mode: 'native' | 'ptc' = 'native') {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   if (mode === 'ptc') {
@@ -76,9 +80,9 @@ async function harness(mode: 'native' | 'ptc' = 'native') {
       Object.assign((child: Context) => installAcpForkTools(child), { inject: ['tools', 'sessionProjections'] }),
     )
   const agent = async (provider = 'acp-demo') => {
-    const session = ctx.sessions.create(SessionId(`fork-tools-${Math.random()}`))
+    const session = await createStoredSession(ctx, `fork-tools-${Math.random()}`)
     session.append('request/header', { header: { config: { provider, model: 'test' } }, reason: 'initial' })
-    const key = { id: session.id, session, options: { provider, model: 'test' }, status: 'running' } as Agent
+    const key = { id: session.id, session, options: { provider, model: 'test' }, status: 'running' } as unknown as Agent
     await ctx.plugin(
       Object.assign(
         (inner: Context) => {

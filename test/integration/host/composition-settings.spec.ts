@@ -5,14 +5,17 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { apply, inject } from '../../../src/host/composition/index.ts'
 import { acpSettingsSchema } from '../../../src/host/composition/installed-profile-registry.ts'
 import type { AcpSettings } from '../../../src/host/composition/installed-profile-registry.ts'
 import type { AcpAgentConfig } from '../../../src/domain/session/agent-config.ts'
 import { createAcpSidecar } from '../../../src/persistence/sidecar.ts'
 import type { AcpBindingData } from '../../../src/persistence/sidecar.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
+import { prepareSessionData } from '../../support/session-factory.ts'
 
 type Watcher = (next: AcpSettings, previous: AcpSettings) => void | Promise<void>
 
@@ -65,6 +68,7 @@ describe('real Cordis ACP composition settings lifecycle', () => {
     const persisted = createAcpSidecar({ root: path.join(home, 'dsh-acp') })
     try {
       await ctx.plugin(SessionStore)
+      await ctx.plugin(MemorySessionData)
       await ctx.plugin(SessionProjectionRegistry)
       const settings = new SettingsDocument({ agents: { codex: agent('Codex', 'codex-acp') } })
       ctx.provide('settings', settings)
@@ -103,7 +107,7 @@ describe('real Cordis ACP composition settings lifecycle', () => {
         return header === undefined ? undefined : { header, revision: 'test-revision' }
       })
       ctx.provide('sessionPersistence', { stat })
-      const leadSession = ctx.sessions.prepare(SessionId('evicted-policy-lead'))
+      const leadSession = await prepareSessionData(ctx, 'evicted-policy-lead')
       const detachLead = ctx.sessions.enter(leadSession)
       ctx.sessions.announce(leadSession)
       // This fixture's sole live Agent shares the test's real owner scope.
@@ -162,7 +166,7 @@ describe('real Cordis ACP composition settings lifecycle', () => {
       await seedBinding(childId)
       await remote.setToolApprovalPolicy(lead.id, { policy: 'ask' })
 
-      const child = ctx.sessions.prepare(childId, { meta: { origin: 'subagent', parentSession: lead.id } })
+      const child = await prepareSessionData(ctx, childId, { origin: 'subagent', parentSession: lead.id })
       headers.set(childId, child.header)
       const detachChild = ctx.sessions.enter(child)
       ctx.sessions.announce(child)
@@ -191,7 +195,7 @@ describe('real Cordis ACP composition settings lifecycle', () => {
       // An ordinary fork copies the dormant parent's effective Lead policy;
       // it never grants that parent a separate writable session policy.
       const forkId = SessionId('evicted-policy-ordinary-fork')
-      const fork = ctx.sessions.prepare(forkId, { meta: { parentSession: childId } })
+      const fork = await prepareSessionData(ctx, forkId, { parentSession: childId })
       headers.set(forkId, fork.header)
       const detachFork = ctx.sessions.enter(fork)
       ctx.sessions.announce(fork)
@@ -219,7 +223,7 @@ describe('real Cordis ACP composition settings lifecycle', () => {
       // Activity ownership permits the Remote read, but the current default
       // model cannot turn unrelated durable native metadata into an ACP route.
       const nativeId = SessionId('evicted-policy-native')
-      const native = ctx.sessions.prepare(nativeId)
+      const native = await prepareSessionData(ctx, nativeId)
       headers.set(nativeId, native.header)
       const detachNative = ctx.sessions.enter(native)
       ctx.sessions.announce(native)
@@ -296,7 +300,14 @@ describe('real Cordis ACP composition settings lifecycle', () => {
       string,
       {
         seq: number
+        inheritedEventCount: number
         snapshotEvents: () => readonly unknown[]
+        readonlyView: () => {
+          seq: number
+          inheritedEventCount: number
+          header: { origin?: string; parentSession?: string }
+          snapshotEvents: () => readonly unknown[]
+        }
         header: { origin?: string; parentSession?: string }
         facts: unknown
         permissions: unknown
@@ -463,11 +474,14 @@ describe('real Cordis ACP composition settings lifecycle', () => {
     // Exercise the production composition resolver against real sidecar rows,
     // session ownership, and live Team membership (not a bridge callback stub).
     const addSession = (id: string, parentSession?: string): void => {
+      const header = { ...(parentSession === undefined ? { origin: 'native' } : { parentSession }) }
       liveSessions.set(id, {
         // 0.2.3's projection snapshot folds from the Session sequence.
         seq: 0,
+        inheritedEventCount: 0,
         snapshotEvents: () => [],
-        header: { ...(parentSession === undefined ? { origin: 'native' } : { parentSession }) },
+        readonlyView: () => ({ seq: 0, inheritedEventCount: 0, header, snapshotEvents: () => [] }),
+        header,
         facts: {},
         permissions: {},
         requestHeader: () => ({ config: { provider: 'acp-codex' } }),
@@ -495,7 +509,14 @@ describe('real Cordis ACP composition settings lifecycle', () => {
     liveAgents.set(teammate.id, teammate)
     liveSessions.set(teammate.id, {
       seq: 0,
+      inheritedEventCount: 0,
       snapshotEvents: () => [],
+      readonlyView: () => ({
+        seq: 0,
+        inheritedEventCount: 0,
+        header: { origin: 'subagent', parentSession: lead.id },
+        snapshotEvents: () => [],
+      }),
       header: { origin: 'subagent', parentSession: lead.id },
       facts: {},
       permissions: {},
