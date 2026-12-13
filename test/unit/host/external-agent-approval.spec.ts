@@ -10,9 +10,11 @@ import type { AcpPermissionAuditRecord } from '../../../src/domain/policy/permis
 import type { AcpNativeUserQuestionService } from '../../../src/domain/policy/elicitation.ts'
 import { detachedSession } from '../../support/session-factory.ts'
 import type * as acp from '@agentclientprotocol/sdk'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 async function fixture() {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SandboxPolicyService, { mode: 'read-only' })
   await ctx.plugin(ApprovalService, { policy: 'ask' })
@@ -165,6 +167,7 @@ it('uses the same external approval path for configured and session-level never'
   const ctx = new Context()
   // 0.2.3's approval service reads its policy projection, so the registry must
   // be mounted for the service to activate and expose `ctx.approval`.
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(ApprovalService, { policy: 'never' })
   const session = detachedSession('configured-never')

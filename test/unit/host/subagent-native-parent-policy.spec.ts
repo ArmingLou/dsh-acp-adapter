@@ -76,7 +76,7 @@ async function setup(residual: ResidualBinding) {
   await ctx.plugin(SystemPrompt, {})
   await installNativeToolRuntime(ctx)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.sessionProjections.register(acpExecutionProjection)
   const dispose = () => () => {}
   ctx.provide('typert', {

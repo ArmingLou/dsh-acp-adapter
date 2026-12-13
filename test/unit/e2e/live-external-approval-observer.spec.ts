@@ -15,6 +15,7 @@ import {
   type ExternalApprovalObservation,
 } from '../../e2e/live-external-approval-observer.ts'
 import { acpPermissionAudit } from '../../e2e/acp-permission-audit.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 it.each(['allowed-once', 'rejected', 'cancelled'] as const)(
   'observes external %s against durable ACP identity without answering or fabricating native events',
@@ -23,6 +24,7 @@ it.each(['allowed-once', 'rejected', 'cancelled'] as const)(
     const ctx = new Context()
     const sidecar = createAcpSidecar({ root })
     try {
+      await ctx.plugin(MemorySessionData)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(ApprovalService, { policy: 'ask' })
       ctx.provide('dshHomePath', (() => root) as never)

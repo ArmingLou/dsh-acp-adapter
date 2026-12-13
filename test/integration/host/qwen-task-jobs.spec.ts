@@ -65,7 +65,7 @@ async function harness(holdFirst = false, lateCleanup = false) {
   await ctx.plugin(WorkingDirectory, { defaultDirectory: root })
   await installNativeToolRuntime(ctx)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(JobsLocal.default, {})
   await ctx.plugin(ToolJobs, {})
   const events: SessionEvent[] = []

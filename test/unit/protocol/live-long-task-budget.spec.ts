@@ -5,6 +5,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { executeSingleToolCall } from '../../support/tool-batch.ts'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 import {
   admitLongTaskTool,
   createLongTaskBudget,
@@ -47,6 +48,7 @@ it('allows two successful identical side effects and rejects the next attempt', 
 
 it('reserves repeat-effect allowance before concurrent Host tool bodies start', async () => {
   const ctx = new CordisContext()
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   const systemPromptFiber = await ctx.plugin(SystemPrompt, {})
   const runtime = await installNativeToolRuntime(ctx)

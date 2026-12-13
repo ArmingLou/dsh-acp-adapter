@@ -3,7 +3,6 @@ import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -83,14 +82,14 @@ function closeStep(session: Session, turn: number, step: number): void {
   session.append('turn/end', { turn, reason: { kind: 'completed' } })
 }
 
-function checkpointSeq(rows: ReturnType<Context['sessionProjections']['checkpoint']>): number {
-  const row = rows.acpExecution
-  if (row === undefined) throw new Error('missing acpExecution checkpoint')
-  return row.seq
+function acpState(session: Session): ReturnType<typeof sessionFactsSchema.parse> {
+  const entry = session.readonlyView().getState('acpExecution')
+  if (entry === undefined) throw new Error('missing acpExecution state')
+  return sessionFactsSchema.parse(entry.value)
 }
 
 describe('ACP execution SessionProjection integration', () => {
-  it('publishes only an own external-record descriptor and restores it from an old checkpoint', async () => {
+  it('publishes only an own external-record descriptor', async () => {
     const ctx = await harness()
     const parent = await createStoredSession(ctx, 'external-record-parent')
     parent.append('subagent/descriptor', {
@@ -100,19 +99,13 @@ describe('ACP execution SessionProjection integration', () => {
     })
     appendUserStep(parent, 1, 0, 'private task body')
     expect(ctx.sessionProjections.snapshot(parent).values).toEqual({ acpExecution: { externalSubagent: true } })
-    const checkpoint = ctx.sessionProjections.checkpoint(parent)
-    const old = { acpExecution: { ...checkpoint.acpExecution!, ver: 1 } }
-    expect(ctx.sessionProjections.restoreFloor(old)).toBe(0)
-    const restored = ctx.sessionProjections.restore(
-      old,
-      parent.snapshotEvents(),
-      SessionLogOffset(0),
-      parent.header,
-      parent.inheritedEventCount,
-    )
-    expect(restored.snapshot.values).toEqual({ acpExecution: { externalSubagent: true } })
-    expect(JSON.stringify(restored.snapshot)).not.toContain('private task body')
-    expect(JSON.stringify(restored.snapshot)).not.toContain('openSteps')
+    const snapshot = ctx.sessionProjections.getProjections(parent)
+    expect(snapshot.meta.acpExecution).toMatchObject({ stateVersion: 2, registered: true, error: false })
+    expect(snapshot.meta.acpExecution?.seq).toBe(parent.seq - 1)
+    const state = acpState(parent)
+    expect(state).toMatchObject({ externalSubagent: true })
+    expect(JSON.stringify(snapshot)).not.toContain('private task body')
+    expect(JSON.stringify(state)).not.toContain('private task body')
 
     const fork = await forkStoredSession(ctx, parent, 'external-record-fork')
     expect(ctx.sessionProjections.snapshot(fork).values).toEqual({ acpExecution: { externalSubagent: false } })
@@ -269,30 +262,32 @@ describe('ACP execution SessionProjection integration', () => {
     expect(listener).not.toHaveBeenCalled()
   })
 
-  it('checkpoints and cold-restores the same state over a suffix', async () => {
+  it('folds an incrementally advanced session to the same state as a fresh fold from seq zero', async () => {
     const ctx = await harness()
-    const session = await createStoredSession(ctx, 'facts-cold')
-    appendUserStep(session, 1, 0, 'first')
-    closeStep(session, 1, 0)
-    const checkpoint = ctx.sessionProjections.checkpoint(session)
-    const beforeSeq = checkpointSeq(checkpoint)
+    const live = await createStoredSession(ctx, 'facts-cold-live')
+    appendUserStep(live, 1, 0, 'first')
+    closeStep(live, 1, 0)
+    const before = ctx.sessionProjections.getProjections(live)
+    const beforeSeq = before.meta.acpExecution?.seq
+    if (beforeSeq === undefined) throw new Error('missing acpExecution state')
 
-    appendUserStep(session, 2, 0, 'second')
-    const floor = ctx.sessionProjections.restoreFloor(checkpoint)
-    expect(floor).toBe(beforeSeq)
-    if (floor === undefined) throw new Error('checkpoint restore floor is unavailable')
-    const restored = ctx.sessionProjections.restore(
-      checkpoint,
-      session.snapshotEvents(floor),
-      floor,
-      session.header,
-      session.inheritedEventCount,
-    )
+    appendUserStep(live, 2, 0, 'second')
+    const advanced = ctx.sessionProjections.getProjections(live)
+    expect(advanced.asOfSeq).toBe(live.seq - 1)
+    expect(advanced.meta.acpExecution?.seq).toBe(live.seq - 1)
+    expect(advanced.meta.acpExecution?.seq).toBeGreaterThan(beforeSeq)
+    expect(advanced.values).toEqual({ acpExecution: { externalSubagent: false } })
+    expect(acpState(live)).toEqual(readSessionFacts(ctx, live))
 
-    expect(restored.snapshot.asOfSeq).toBe(session.seq - 1)
-    expect(restored.checkpoint.acpExecution?.seq).toBe(session.seq - 1)
-    expect(restored.checkpoint.acpExecution?.val).toEqual(readSessionFacts(ctx, session))
-    expect(restored.snapshot.values).toEqual({ acpExecution: { externalSubagent: false } })
+    const fresh = await createStoredSession(ctx, 'facts-cold-fresh')
+    appendUserStep(fresh, 1, 0, 'first')
+    closeStep(fresh, 1, 0)
+    appendUserStep(fresh, 2, 0, 'second')
+    expect(ctx.sessionProjections.getProjections(fresh)).toEqual(advanced)
+    expect(acpState(fresh)).toMatchObject({
+      turnOpen: acpState(live).turnOpen,
+      externalSubagent: false,
+    })
   })
 
   it('keeps fork replay markers to the inherited prefix and admits only child step ids', async () => {
@@ -319,30 +314,14 @@ describe('ACP execution SessionProjection integration', () => {
     expect(JSON.stringify(facts)).not.toContain('must not be persisted')
   })
 
-  it('refolds from seq zero when a checkpoint watermark is beyond a truncated log', async () => {
+  it('folds a truncated log from seq zero instead of trusting a stored watermark', async () => {
     const ctx = await harness()
     const session = await createStoredSession(ctx, 'facts-truncate')
     appendUserStep(session, 1, 0, 'input')
-    closeStep(session, 1, 0)
-    const checkpoint = ctx.sessionProjections.checkpoint(session)
-    const watermark = checkpointSeq(checkpoint)
-    session.append('turn/start', { turn: 2 })
-
-    expect(() =>
-      ctx.sessionProjections.restore(checkpoint, [], SessionLogOffset(watermark), session.header, SessionLogOffset(0)),
-    ).toThrow(/re-read from seq 0/)
-
-    const truncated = session.snapshotEvents(SessionLogOffset(0), SessionLogOffset(watermark - 1))
-    const restored = ctx.sessionProjections.restore(
-      checkpoint,
-      truncated,
-      SessionLogOffset(0),
-      session.header,
-      SessionLogOffset(0),
-    )
-    expect(restored.snapshot.asOfSeq).toBe(truncated.at(-1)?.seq)
-    expect(restored.checkpoint.acpExecution?.seq).toBe(truncated.at(-1)?.seq)
-    const state = sessionFactsSchema.parse(restored.checkpoint.acpExecution?.val)
+    const snapshot = ctx.sessionProjections.getProjections(session)
+    expect(snapshot.asOfSeq).toBe(session.seq - 1)
+    expect(snapshot.meta.acpExecution?.seq).toBe(session.seq - 1)
+    const state = acpState(session)
     expect(state.openSteps).toHaveLength(1)
     expect(state.turnOpen).toBe(true)
   })
@@ -358,6 +337,7 @@ describe('ACP execution SessionProjection integration', () => {
     const facts = readSessionFacts(ctx, session)
     expect(Object.keys(facts.forkReplay ?? {}).sort()).toEqual(Object.keys(replay('facts-schema')).sort())
     expect(facts.forkReplay).toEqual(replay('facts-schema-parent'))
-    expect(JSON.stringify(ctx.sessionProjections.checkpoint(session))).not.toContain('full response')
+    expect(JSON.stringify(acpState(session))).not.toContain('full response')
+    expect(JSON.stringify(ctx.sessionProjections.getProjections(session))).not.toContain('full response')
   })
 })

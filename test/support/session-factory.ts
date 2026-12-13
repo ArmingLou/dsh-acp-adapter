@@ -8,8 +8,14 @@ import {
   type SessionHeader,
   type SessionHeaderMeta,
 } from '@deepseek-ai/dsh-session'
-import { ArraySessionData, buildForkCreation, type SessionData } from '@deepseek-ai/dsh-session-data'
+import {
+  ArraySessionData,
+  buildForkCreation,
+  type SessionData,
+  type SessionDataService,
+} from '@deepseek-ai/dsh-session-data'
 import { Session, SessionStore } from '@deepseek-ai/dsh-session-store'
+import { detachedSessionData } from './memory-session-data.ts'
 
 /**
  * The `sessions` context member is typed with the store *interface* from
@@ -20,14 +26,22 @@ function sessionStore(ctx: Context): SessionStore {
   return ctx.sessions as SessionStore
 }
 
-/** Detached session outside the store; equivalent of the old `Session.create(id, seed?, header?)`. */
+/**
+ * Detached session outside the store; equivalent of the old `Session.create(id, seed?, header?)`.
+ * Pass the context's `sessionData` when the session's projections are read: state cells live on
+ * the service the data binds, so only a service that registered the projections can fold them.
+ */
 export function detachedSession(
   id: string,
   seed: readonly SessionEvent[] = [],
   header?: SessionHeader,
+  sessionData: SessionDataService = detachedSessionData(),
 ): Session {
   return Session.fromData(
-    new ArraySessionData(checkSessionLog(SessionId(id), header, seed, SessionLogOffset(0), 'snapshot')),
+    new ArraySessionData(
+      checkSessionLog(SessionId(id), header, seed, SessionLogOffset(0), 'snapshot'),
+      sessionData,
+    ),
     { mode: 'create' },
   )
 }
@@ -39,10 +53,12 @@ export function restoredSession(
   header: SessionHeader,
   inheritedEventCount: SessionLogOffset = SessionLogOffset(0),
   eventState: 'detached' | 'shared-frozen' = 'detached',
+  sessionData: SessionDataService = detachedSessionData(),
 ): Session {
   return Session.fromData(
     new ArraySessionData(
       checkSessionLog(SessionId(id), header, events, inheritedEventCount, eventState),
+      sessionData,
     ),
     { mode: 'restore' },
   )

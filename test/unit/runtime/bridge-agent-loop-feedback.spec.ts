@@ -113,7 +113,7 @@ async function createHarness(sessionId: string) {
     await ctx.plugin(SystemPrompt, {}),
     await installNativeToolRuntime(ctx),
     await ctx.plugin(AgentRegistry),
-    await ctx.plugin(AgentLoop, { agents: [] }),
+    await ctx.plugin(AgentLoop, {}),
   ]
   cleanup.push(async () => {
     for (const fiber of fibers.reverse()) await fiber.dispose()

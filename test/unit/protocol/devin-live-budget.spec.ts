@@ -5,6 +5,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { executeSingleToolCall } from '../../support/tool-batch.ts'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 import {
   createDevinLiveToolBudget,
   devinLiveWaitCondition,
@@ -139,6 +140,7 @@ it('admits at most sixteen concurrent dispatch attempts before denying the rest'
 
 it('uses the Host ToolRuntime guard to deny prohibited Lead messages before the tool body', async () => {
   const ctx = new CordisContext()
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   const systemPromptFiber = await ctx.plugin(SystemPrompt, {})
   const runtimeFiber = await installNativeToolRuntime(ctx)
@@ -187,6 +189,7 @@ it('uses the Host ToolRuntime guard to deny prohibited Lead messages before the 
 
 it('caps real concurrent Host tool bodies at sixteen admissions', async () => {
   const ctx = new CordisContext()
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   const systemPromptFiber = await ctx.plugin(SystemPrompt, {})
   const runtimeFiber = await installNativeToolRuntime(ctx)

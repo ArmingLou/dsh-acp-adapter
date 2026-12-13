@@ -25,6 +25,7 @@ import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
 import { executeSingleToolCall } from '../../support/tool-batch.ts'
 import { detachedSession, restoredSession } from '../../support/session-factory.ts'
 import { installNativeToolRuntime, installPtcToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 const cleanup: Array<() => Promise<unknown>> = []
 const diagnosticRemovers: Array<() => void> = []
@@ -476,6 +477,7 @@ describe('session-owned native Teams MCP bridge', () => {
 
   it('keeps real ToolRuntime exclusive calls behind pending calls and ahead of later parallel calls', async () => {
     const dsh = new CordisContext()
+    await dsh.plugin(MemorySessionData)
     const projectionFiber = await dsh.plugin(SessionProjectionRegistry)
     const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
     const runtimeFiber = await installNativeToolRuntime(dsh)
@@ -642,6 +644,7 @@ describe('session-owned native Teams MCP bridge', () => {
 
   it('reports terminal evidence only after real successful concludesTurn execution', async () => {
     const dsh = new CordisContext()
+    await dsh.plugin(MemorySessionData)
     const projectionFiber = await dsh.plugin(SessionProjectionRegistry)
     const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
     const runtimeFiber = await installNativeToolRuntime(dsh)
@@ -1627,6 +1630,7 @@ describe('session-owned native Teams MCP bridge', () => {
     'uses official assembled %s schemas as the bridge directory and preserves ToolRuntime execution limits',
     async (mode) => {
       const dsh = new CordisContext()
+      await dsh.plugin(MemorySessionData)
       const projectionFiber = await dsh.plugin(SessionProjectionRegistry)
       const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
       const ptcFiber = mode === 'native' ? undefined : await dsh.plugin(BridgeFakePtcRuntime)

@@ -10,6 +10,7 @@ import {
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { Session } from '@deepseek-ai/dsh-session-store'
 import { createSessionFormatCatalogWithChildren } from '@deepseek-ai/dsh-session-format-catalog'
 import { releasedV3SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3-to-v4'
@@ -154,6 +155,7 @@ function recordDetail(
 }
 
 function transcriptLog(
+  sessionData: SessionDataService,
   header: SessionHeader,
   label: string,
   startedAt: number,
@@ -233,7 +235,7 @@ function transcriptLog(
     throw new Error('ACP_SUBAGENT_TRANSCRIPT_INVALID: projected child must remain read-only')
   if (header.version === SESSION_FORMAT_VERSION) {
     const validated = Session.fromData(
-      new ArraySessionData(checkSessionLog(header.id, header, events, SessionLogOffset(0), 'detached')),
+      new ArraySessionData(checkSessionLog(header.id, header, events, SessionLogOffset(0), 'detached'), sessionData),
       { mode: 'restore' },
     )
     if (validated.deriveMessages().length !== 2)
@@ -243,6 +245,7 @@ function transcriptLog(
 }
 
 function projectionLog(
+  sessionData: SessionDataService,
   context: ExternalProjectionContext,
   observation: ExternalDelegationObservation,
   id: string,
@@ -263,7 +266,7 @@ function projectionLog(
     origin: 'subagent',
     delegationDepth: (context.parentDelegationDepth ?? 0) + 1,
   }
-  return transcriptLog(header, label, startedAt, completedAt, {
+  return transcriptLog(sessionData, header, label, startedAt, completedAt, {
     profileKind: observation.profileKind,
     task: { ...observation.task, text: bounded(observation.task.text) },
     result: { ...observation.result, text: bounded(observation.result.text) },
@@ -304,6 +307,7 @@ function isCurrentProjectionEnvelope(row: AcpActivityRecord): boolean {
 }
 
 function storedProjection(
+  sessionData: SessionDataService,
   row: AcpActivityRecord,
 ): { readonly detail: ProjectedDetail; readonly expected: ReturnType<typeof projectionLog> } | undefined {
   if (row.rawDetail === undefined) return undefined
@@ -337,7 +341,7 @@ function storedProjection(
     return undefined
   let expected: ReturnType<typeof transcriptLog>
   try {
-    expected = transcriptLog(header, value.projectionLabel, value.projectionStartedAt, value.projectionCompletedAt, {
+    expected = transcriptLog(sessionData, header, value.projectionLabel, value.projectionStartedAt, value.projectionCompletedAt, {
       profileKind: String(value.profileKind),
       task: value.task as ProjectedDetail['task'],
       result: value.result as ProjectedDetail['result'],
@@ -415,6 +419,7 @@ export class ExternalSubagentProjector {
     private readonly persistence: Pick<SessionPersistence, 'create' | 'open'>,
     private readonly sidecar: Pick<AcpSidecar, 'upsertActivity'> &
       Partial<Pick<AcpSidecar, 'listProjectedSubagentActivities'>>,
+    private readonly sessionData: SessionDataService,
     private readonly publishChild?: (header: SessionHeader, label: string) => Promise<void>,
   ) {}
 
@@ -497,7 +502,7 @@ export class ExternalSubagentProjector {
     let repaired = 0
     let conflicted = 0
     for (const row of rows) {
-      const stored = storedProjection(row)
+      const stored = storedProjection(this.sessionData, row)
       if (stored === undefined) {
         // Historical projections follow the host migration policy. Never
         // rewrite unsupported generations or synthesize missing history.
@@ -545,7 +550,7 @@ export class ExternalSubagentProjector {
     if (!observation.projectionEligible || observation.status !== 'completed') return undefined
     const id = childId(context, observation)
     const safe = safeObservation(observation)
-    const expected = projectionLog(context, safe, id)
+    const expected = projectionLog(this.sessionData, context, safe, id)
     const detail = recordDetail(id, context, safe, expected)
 
     // Stage the complete canonical transaction first. If the process crashes

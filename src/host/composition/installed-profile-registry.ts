@@ -36,6 +36,7 @@ import { AcpRemoteService } from '../../remote/service.ts'
 import { auditTimelineRowOf } from './audit-row.ts'
 import { installAcpBackendGuard } from './backend-guard.ts'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { installExternalChildCatalog } from '../subagent/catalog-publication.ts'
 import { ExternalSubagentProjector } from '../subagent/external-projector.ts'
 import type { AcpRecoveryView } from '../../contract/remote.ts'
@@ -267,9 +268,10 @@ export function installInstalledProfileRegistry(
   const persistenceFiber =
     sidecar === undefined
       ? undefined
-      : ctx.inject(['sessionPersistence', 'sessions', 'sessionProjections'], (childCtx: Context) => {
+      : ctx.inject(['sessionPersistence', 'sessions', 'sessionProjections', 'sessionData'], (childCtx: Context) => {
           if (disposed) return
           const persistence = (childCtx as Context & { sessionPersistence: SessionPersistence }).sessionPersistence
+          const sessionData = (childCtx as Context & { sessionData: SessionDataService }).sessionData
           let publishChild: ReturnType<typeof installExternalChildCatalog> | undefined
           const catalog =
             sessionStore === undefined
@@ -283,6 +285,7 @@ export function installInstalledProfileRegistry(
           const projector = new ExternalSubagentProjector(
             persistence,
             sidecar,
+            sessionData,
             catalog === undefined
               ? undefined
               : async (header, label) => {

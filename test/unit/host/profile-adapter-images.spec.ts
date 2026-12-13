@@ -10,6 +10,7 @@ import {
 import LlmRuntime, { createUserMessage, markAgentLoopRequest, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { detachedSession } from '../../support/session-factory.ts'
@@ -19,6 +20,7 @@ import type { AcpSidecar } from '../../../src/persistence/sidecar.ts'
 import type { DispatchLedgerStore, DispatchRecord } from '../../../src/runtime/session/dispatch-ledger.ts'
 import { withSessionFacts } from '../../support/session-facts.ts'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 const provider = 'acp-images'
 const cleanup: Array<() => unknown | Promise<unknown>> = []
@@ -51,6 +53,10 @@ async function harness() {
   const ctx = new Context()
   const fibers = [
     await ctx.plugin(LlmRuntime),
+    // 0.3.0 folds `request/header` through a sessionData state key the store
+    // registers, so the fixture must mount both before synthetic sessions read it.
+    await ctx.plugin(SessionStore),
+    await ctx.plugin(MemorySessionData),
     await ctx.plugin(SessionProjectionRegistry),
     await ctx.plugin(SystemPrompt, {}),
     await installNativeToolRuntime(ctx),
@@ -165,7 +171,7 @@ async function harness() {
     imageSupported: boolean | undefined,
     content: ContentBlock[] = [{ type: 'text', text: 'Begin' }],
   ) => {
-    const session = detachedSession(id)
+    const session = detachedSession(id, [], undefined, ctx.sessionData)
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 0 })
     const message = createUserMessage({ source: { kind: 'user' }, content })

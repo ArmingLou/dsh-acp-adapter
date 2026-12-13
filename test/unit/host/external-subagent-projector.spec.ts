@@ -12,6 +12,7 @@ import type { SessionHandle, SessionHandleReadResult } from '@deepseek-ai/dsh-se
 import { SessionId, SessionLogOffset, snapshotSessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionHeader, SessionEvent, SessionSeedEventState } from '@deepseek-ai/dsh-session'
 import { createAcpSidecar } from '../../../src/persistence/sidecar.ts'
+import { detachedSessionData } from '../../support/memory-session-data.ts'
 import { BlockAssembler, expandAssistantStream } from '@deepseek-ai/dsh-llm'
 import { foldSubagentDescriptor, SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 
@@ -74,7 +75,7 @@ describe('external subagent projector', () => {
   it('ignores failed or evidence-incomplete delegations even when projection is automatic', async () => {
     const persistence = handleStorage()
     const sidecar = { upsertActivity: vi.fn() }
-    const projector = new ExternalSubagentProjector(persistence, sidecar as never)
+    const projector = new ExternalSubagentProjector(persistence, sidecar as never, detachedSessionData())
     const context = {
       profileId: 'claude',
       bindingGeneration: 1,
@@ -103,7 +104,7 @@ describe('external subagent projector', () => {
           activities.push(row)
           return row as never
         }),
-      })
+      }, detachedSessionData())
       const result = await projector.project(observation, {
         profileId: 'claude',
         bindingGeneration: 1,
@@ -142,7 +143,7 @@ describe('external subagent projector', () => {
   it('is idempotent for the same evidence and rejects when the parent has no durability seam', async () => {
     const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
     const persistence = handleStorage(records)
-    const projector = new ExternalSubagentProjector(persistence, { upsertActivity: async (row) => row as never })
+    const projector = new ExternalSubagentProjector(persistence, { upsertActivity: async (row) => row as never }, detachedSessionData())
     const context = {
       profileId: 'claude',
       bindingGeneration: 1,
@@ -163,7 +164,7 @@ describe('external subagent projector', () => {
     const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
     const projector = new ExternalSubagentProjector(handleStorage(records), {
       upsertActivity: async (row) => row as never,
-    })
+    }, detachedSessionData())
     const result = await projector.project(
       { ...observation, usage: { inputTokens: 10, outputTokens: 3, source: 'agent-structured-live' } },
       {
@@ -193,7 +194,7 @@ describe('external subagent projector', () => {
       const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
       const projector = new ExternalSubagentProjector(handleStorage(records), {
         upsertActivity: async (row) => row as never,
-      })
+      }, detachedSessionData())
       const context = {
         profileId: 'claude',
         bindingGeneration: 1,
@@ -247,7 +248,7 @@ describe('external subagent projector', () => {
         statuses.push(row.status)
         return row as never
       },
-    })
+    }, detachedSessionData())
     await expect(
       projector.project(observation, {
         profileId: 'claude',
@@ -273,7 +274,7 @@ describe('external subagent projector', () => {
       const projector = new ExternalSubagentProjector(storage, {
         upsertActivity: update,
         listProjectedSubagentActivities: async () => [row] as never,
-      })
+      }, detachedSessionData())
       await expect(projector.repairInterrupted()).resolves.toEqual({ committed: 0, repaired: 0, conflicted: 0 })
       expect(row).toEqual(original)
       expect(storage.create).not.toHaveBeenCalled()
@@ -303,7 +304,7 @@ describe('external subagent projector', () => {
         listProjectedSubagentActivities: vi.fn(async () => [...activities.values()] as never),
       }
       const persistence = handleStorage(records)
-      const projector = new ExternalSubagentProjector(persistence, sidecar as never)
+      const projector = new ExternalSubagentProjector(persistence, sidecar as never, detachedSessionData())
       const context = {
         profileId: 'claude',
         bindingGeneration: 1,
@@ -361,7 +362,7 @@ describe('external subagent projector', () => {
       },
       listProjectedSubagentActivities: async () => (row === undefined ? [] : ([row] as never)),
     }
-    const projector = new ExternalSubagentProjector(handleStorage(records), sidecar)
+    const projector = new ExternalSubagentProjector(handleStorage(records), sidecar, detachedSessionData())
     const result = await projector.project(observation, {
       profileId: 'claude',
       bindingGeneration: 1,
@@ -391,7 +392,7 @@ describe('external subagent projector', () => {
       expect(header.version).toBe(4)
       expect(label).toBe('Code inspection')
     })
-    const repair = new ExternalSubagentProjector(handleStorage(records), sidecar, publish)
+    const repair = new ExternalSubagentProjector(handleStorage(records), sidecar, detachedSessionData(), publish)
     expect(await repair.repairInterrupted()).toEqual({ committed: 1, repaired: 1, conflicted: 0 })
     expect(publish).toHaveBeenCalledOnce()
     expect(await repair.repairInterrupted()).toEqual({ committed: 1, repaired: 0, conflicted: 0 })
@@ -407,7 +408,7 @@ describe('external subagent projector', () => {
     records.set('parent', { meta: { id: 'parent', cwd: '/tmp' } as never, events: [] })
     const persistence = handleStorage(records)
     try {
-      const projector = new ExternalSubagentProjector(persistence, sidecar)
+      const projector = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData())
       const result = await projector.project(
         {
           ...observation,
@@ -468,7 +469,7 @@ describe('external subagent projector', () => {
       },
     }
     try {
-      const first = new ExternalSubagentProjector(persistence, sidecar)
+      const first = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData())
       await expect(first.project(input, context)).rejects.toThrow('simulated projection commit failure')
       const [staged] = await sidecar.listProjectedSubagentActivities()
       const stagedDetail = JSON.parse(staged!.rawDetail!) as {
@@ -491,7 +492,7 @@ describe('external subagent projector', () => {
 
       await sidecar.dispose()
       sidecar = createAcpSidecar({ root })
-      const reopened = new ExternalSubagentProjector(persistence, sidecar)
+      const reopened = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData())
       await expect(reopened.repairInterrupted()).resolves.toEqual({ committed: 1, repaired: 1, conflicted: 0 })
       const [restored] = await sidecar.listProjectedSubagentActivities()
       expect(restored?.status).toBe('completed')

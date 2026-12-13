@@ -8,6 +8,7 @@ import LlmRuntime, { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import { apply, inject } from '../../../src/host/composition/index.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 class NativeAdapter extends LlmAdapter {
   readonly calls: string[] = []
@@ -38,6 +39,7 @@ describe('third-party host coexistence', () => {
   it('keeps a real llm/stream observer and native route intact after ACP registration', async () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-acp-coexistence-'))
     const ctx = new Context()
+    await ctx.plugin(MemorySessionData)
     await ctx.plugin(SessionProjectionRegistry)
     // This registry-only fixture never dispatches an ACP AgentLoop turn.
     ctx.provide('permissionPresets', {})

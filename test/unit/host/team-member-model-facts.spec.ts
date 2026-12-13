@@ -10,6 +10,7 @@ import { installTeamMemberModelFacts } from '../../../src/host/teams/member-mode
 import { readMemberRequestModel } from '../../../src/host/teams/member-model-facts.ts'
 import { executeSingleToolCall } from '../../support/tool-batch.ts'
 import { installNativeToolRuntime, installPtcToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 type RosterRow = LegacyTeamMemberView & { model?: string; diagnostics: string[] }
 
@@ -45,6 +46,7 @@ const memberSchema = {
 async function harness(mode: 'native' | 'ptc' = 'native', project = true) {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   if (mode === 'ptc') {

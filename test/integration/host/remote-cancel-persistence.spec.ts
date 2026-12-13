@@ -44,7 +44,7 @@ async function harness(cancelAt = 1, emitText = true, atomicSteering = false) {
   await ctx.plugin(WorkingDirectory, { defaultDirectory: root })
   await installNativeToolRuntime(ctx)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   ctx.sessionProjections.register(acpExecutionProjection)
   const sessionId = SessionId('remote-cancel-persistence')
   let prompts = 0

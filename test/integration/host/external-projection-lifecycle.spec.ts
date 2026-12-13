@@ -14,6 +14,7 @@ import type { AcpProfileAdapter } from '../../../src/host/composition/profile-ad
 import { ExternalSubagentProjector } from '../../../src/host/subagent/external-projector.ts'
 import * as Sidecar from '../../../src/persistence/sidecar.ts'
 import { detachedSession } from '../../support/session-factory.ts'
+import { detachedSessionData, MemorySessionData } from '../../support/memory-session-data.ts'
 
 const roots: string[] = []
 const contexts: Context[] = []
@@ -40,14 +41,20 @@ async function fixture(repair = false, catalogBarrier = false) {
   roots.push(home)
   const ctx = new Context()
   contexts.push(ctx)
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
-  const parent = detachedSession('parent', [], {
-    version: SESSION_FORMAT_VERSION,
-    id: SessionId('parent'),
-    createdAt: 1,
-    cwd: home,
-    isSeeded: false,
-  })
+  const parent = detachedSession(
+    'parent',
+    [],
+    {
+      version: SESSION_FORMAT_VERSION,
+      id: SessionId('parent'),
+      createdAt: 1,
+      cwd: home,
+      isSeeded: false,
+    },
+    ctx.sessionData,
+  )
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const catalogEntered = Promise.withResolvers<void>()
@@ -170,6 +177,7 @@ async function fixture(repair = false, catalogBarrier = false) {
           },
         },
         seed,
+        detachedSessionData(),
       )
       await expect(
         projector.project(observation, { ...projectionContext, flushParent: async () => false }),

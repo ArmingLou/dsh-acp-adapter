@@ -12,6 +12,7 @@ import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-app
 import { installLiveTeamApprovalPolicy } from '../../e2e/live-team-approval-policy.ts'
 import { executeSingleToolCall } from '../../support/tool-batch.ts'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 // Run the published native bash escalation implementation. The shell executor
 // alone is a recorder, so no process/model/browser or host artifact is needed.
@@ -34,6 +35,7 @@ const args = {
 async function fixture() {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access' })

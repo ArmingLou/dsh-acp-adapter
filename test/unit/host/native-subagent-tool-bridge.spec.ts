@@ -7,10 +7,12 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
 import { apply as installControl } from '@deepseek-ai/dsh-tool-subagent-control'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 
 describe('published native subagent tools survive the ACP bridge', () => {
   it.each(['Teams absent', 'Teams present with independent child'])('%s', async (scenario) => {
     const ctx = new Context()
+    await ctx.plugin(MemorySessionData)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt, {})
     await installNativeToolRuntime(ctx)
