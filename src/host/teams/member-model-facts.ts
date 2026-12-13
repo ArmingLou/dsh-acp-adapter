@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-session-query'
+import { readModelSelection } from '../composition/projection-read.ts'
 
 /** Read the model actually requested by this Session, without activating a dormant child. */
 export async function readMemberRequestModel(
@@ -12,7 +13,7 @@ export async function readMemberRequestModel(
   const child = ctx.get('agents', false)?.get(id as never)
   const session = child?.session ?? ctx.get('sessions')?.get(id as never)
   if (session !== undefined) {
-    const selection = ctx.get('sessionProjections')?.stateOf(session, 'modelSelection')?.lastUsed
+    const selection = readModelSelection(ctx, session)?.lastUsed
     const used = selection ?? session.requestHeader()?.config
     return used?.provider === provider ? used.model : undefined
   }

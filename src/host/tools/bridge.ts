@@ -2,10 +2,10 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
 import { RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type * as acp from '@agentclientprotocol/sdk'
 import { Server } from '@modelcontextprotocol/server'
@@ -376,14 +376,43 @@ function bridgeDefinitions(ctx: Context, sessionId: string, schemas: readonly To
   const definitions = new Map<string, ToolDefinition>()
   // Use the same scoped registry as native execution. No independent tool list:
   // plugin registration, scoped shadows and restrictions remain owned by DSH.
-  for (const schema of tools.schemas(agent).sort((left, right) => left.name.localeCompare(right.name))) {
+  // 0.2.3-alpha.3 replaced `ToolsService.schemas()` with the registry's
+  // `getAll()`: the selected root's entries, which are the same definitions the
+  // step declares (a PTC root lists only its program entry, as before).
+  // `getAll()` throws `ToolRegistryUnavailableError` while no root registry is
+  // loaded; this probe then reports "no bridge" instead of failing the caller.
+  let entries: readonly ToolDefinition[]
+  try {
+    entries = tools.getAll(agent)
+  } catch {
+    return undefined
+  }
+  for (const schema of [...entries].sort((left, right) => left.name.localeCompare(right.name))) {
     const visibleSchema = visible.get(schema.name)
     if (visibleSchema === undefined || duplicates.has(schema.name)) continue
     const definition = tools.get(schema.name, agent)
     if (definition !== undefined) definitions.set(schema.name, definition)
   }
+  // 0.2.3 moved the PTC transport's run_code out of the registered registry: it
+  // is executor-owned, so the root lists only its program entry while the
+  // Agent's assembled schemas carry it. The bridge still has to advertise (and
+  // dispatch) it, so give the assembled reserved transport a definition-shaped
+  // identity and let the executor handle the call; only that name is synthesized.
+  let runCode: ToolDefinition | undefined
+  const runCodeSchema = visible.get(RUN_CODE_NAME)
+  if (runCodeSchema !== undefined && !definitions.has(RUN_CODE_NAME) && !duplicates.has(RUN_CODE_NAME)) {
+    runCode = {
+      name: RUN_CODE_NAME,
+      description: runCodeSchema.description,
+      parameters: runCodeSchema.parameters,
+      isConcurrencySafe: () => false,
+    } as unknown as ToolDefinition
+    definitions.set(RUN_CODE_NAME, runCode)
+  }
   const currentSchemaKey = schemaValueKey([...definitions.keys()].map((name) => visible.get(name)!))
-  return definitions.size === 0 ? undefined : { agent, tools, teamContext, definitions, visible, currentSchemaKey }
+  return definitions.size === 0
+    ? undefined
+    : { agent, tools, teamContext, definitions, visible, currentSchemaKey, runCode }
 }
 
 /** Registry-owned identity keys track scoped tool and visible schema changes. */
@@ -423,7 +452,7 @@ export async function createDshToolBridge(
   const agents = ctx.get('agents', false)
   const bridge = bridgeDefinitions(ctx, sessionId, schemas)
   if (bridge === undefined || agents === undefined) return undefined
-  const { tools, agent, teamContext, definitions, visible } = bridge
+  const { tools, agent, teamContext, definitions, visible, runCode } = bridge
   const hasTeams = teamContext !== undefined
   const lifetime = new AbortController()
   const deferredWaitReceipts = new DeferredWaitReceipts(sessionId)
@@ -694,7 +723,10 @@ export async function createDshToolBridge(
   // fail-closed in each permission resolver below.
   if (resolveApprovalPolicy !== undefined) await resolveApprovalPolicy().catch(() => undefined)
   // Cordis returns a caller-context proxy for each service lookup, so proxy identity is not service identity.
-  const isDefinitionLive = (name: string, definition: ToolDefinition): boolean => tools.get(name, agent) === definition
+  // The reserved PTC transport has no registry entry; its assembled schema is
+  // the identity that keeps the lease live for this prompt.
+  const isDefinitionLive = (name: string, definition: ToolDefinition): boolean =>
+    definition === runCode ? name === RUN_CODE_NAME && visible.has(name) : tools.get(name, agent) === definition
   const live = (): boolean =>
     !lifetime.signal.aborted &&
     agents.get(sessionId as never) === agent &&
@@ -985,17 +1017,14 @@ export async function createDshToolBridge(
               diagnosticTargetRole = 'unknown'
             }
           }
-          releaseExecution = await executionScheduler.acquire(
-            () =>
-              tools.executionMode({
-                callId: hostCallId as never,
-                name: definition.name,
-                arguments: args,
-                agent,
-                signal: dispatchSignal,
-              }).kind,
-            dispatchSignal,
-          )
+          releaseExecution = await executionScheduler.acquire(() => {
+            // 0.2.2 removed ToolsService.executionMode; the executor pipeline
+            // classifies a call by its resolved definition's own predicate.
+            // 0.2.3-alpha.3 dropped `executable()`; `get()` resolves the same
+            // scoped definition, whose own predicate classifies the call.
+            const tool = tools.get(definition.name, agent)
+            return tool?.isConcurrencySafe?.(args) === true ? 'parallel' : 'exclusive'
+          }, dispatchSignal)
           if (
             releaseExecution === undefined ||
             dispatchSignal.aborted ||
@@ -1089,17 +1118,37 @@ export async function createDshToolBridge(
             bodySignal.addEventListener('abort', onDispatchAbort, { once: true })
             if (bodySignal.aborted) onDispatchAbort()
           }
-          let result: Awaited<ReturnType<typeof tools.execute>>
+          let result: ToolExecutionResult
           try {
-            result = await agents.withInitiator(agent, () =>
+            // 0.2.2 replaced the single-call ToolsService.execute with a batch
+            // entry point; this bridge dispatches one call at a time.
+            //
+            // 0.2.3-alpha.3 removed `ToolsService.resolve()` and the
+            // `ResolvedToolSet` hand-off: a batch without `toolStep` admits the
+            // selected root's current entries (`root.getAll(agent)`), so the
+            // conditional registrations (`when`, e.g. web_search/web_fetch) that
+            // this bridge advertises stay admissible without a step snapshot.
+            // A capture would instead pin `declares()` identities to this
+            // prompt's moment and turn a mid-prompt `tools/change` into
+            // UNKNOWN_TOOL, which the bridge already handles by closing the lease.
+            let outcome: ToolExecutionResult | undefined
+            const settled = await agents.withInitiator(agent, () =>
               tools.execute({
-                callId: hostCallId as never,
-                name: definition.name,
-                arguments: args,
+                calls: [
+                  {
+                    type: 'tool-call',
+                    id: hostCallId as never,
+                    name: definition.name,
+                    arguments: JSON.stringify(args),
+                  },
+                ],
                 agent,
                 signal: bodySignal,
               }),
             )
+            outcome = settled.results[0]?.result
+            if (outcome === undefined) throw new Error('ACP_HOST_TOOL_BATCH_EMPTY')
+            result = outcome
             if (toolErrorInfoCode(result.error) === TOOL_ABORTED_BEFORE_DISPATCH)
               callRecord.abortedBeforeDispatch = true
             if (diagnosticEnabled && diagnosticBase !== undefined) {
@@ -1396,8 +1445,9 @@ export async function createDshToolBridge(
         // Adapter replacement can replace both Agent and Session objects. A
         // replacement Session is eligible only when its immutable header and
         // complete original event prefix match the retained baseline.
-        const serviceContext = ctx.root ?? ctx
-        const currentAgents = serviceContext.get('agents', false) ?? (ctx.root === undefined ? agents : undefined)
+        const serviceContext = ctx[Context.root] ?? ctx
+        const currentAgents =
+          serviceContext.get('agents', false) ?? (ctx[Context.root] === undefined ? agents : undefined)
         const currentAgent = currentAgents?.get(sessionId as never)
         const sessions = serviceContext.get('sessions', false)
         const currentSession = sessions?.get(sessionId as never)

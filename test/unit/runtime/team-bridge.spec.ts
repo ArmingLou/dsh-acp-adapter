@@ -2,13 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHmac } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { Context as CordisContext } from '@deepseek-ai/cordis'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool, RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
+import { defineTool, RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
+import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { PtcRunRequest, PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
-import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { RequestPermissionRequest, CreateElicitationRequest } from '@agentclientprotocol/sdk'
 import { fileURLToPath } from 'node:url'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
@@ -20,6 +22,9 @@ import { AcpClientConnection } from '../../../src/protocol/v1/connection.ts'
 import { installLiveDiagnosticTrace } from '../../../src/contract/live-diagnostic-trace.ts'
 import type { LiveDiagnosticEvent } from '../../../src/contract/live-diagnostic-trace.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
+import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { detachedSession, restoredSession } from '../../support/session-factory.ts'
+import { installNativeToolRuntime, installPtcToolRuntime } from '../../support/tool-runtime.ts'
 
 const cleanup: Array<() => Promise<unknown>> = []
 const diagnosticRemovers: Array<() => void> = []
@@ -31,7 +36,7 @@ class BridgeFakePtcRuntime extends PtcRuntime {
     return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120_000 }
   }
   run(_request: PtcRunRequest): Promise<PtcRunResult> {
-    return Promise.resolve({ logs: [] })
+    return Promise.resolve({ output: [] })
   }
 }
 
@@ -40,7 +45,7 @@ function withInitiator<T>(_agent: unknown, operation: () => T): T {
 }
 
 function createFeedbackSession(source: unknown = { kind: 'user' }): Session {
-  const session = Session.create(SessionId('lead'))
+  const session = detachedSession('lead')
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append(
@@ -57,9 +62,9 @@ function restoreFeedbackSession(
   header: Session['header'] = source.header,
   eventState: 'detached' | 'shared-frozen' = 'shared-frozen',
 ): Session {
-  return Session.fromRestore(
-    SessionId('lead'),
-    events as Parameters<typeof Session.fromRestore>[1],
+  return restoredSession(
+    'lead',
+    events as readonly SessionEvent[],
     header,
     source.inheritedEventCount,
     eventState,
@@ -251,7 +256,23 @@ async function setup(
   )
   const hidden = new Set<string>()
   const membership = { current: { role, id: 'member-1', root: rootAgent } }
-  const execute = vi.fn(async (input) => ({ content: [{ type: 'text', text: input.name }], isError: false }))
+  // Tests script one canonical call result; the bridge now dispatches a batch.
+  const execute = vi.fn(
+    async (input: { calls: readonly { id: string; name: string }[]; signal: AbortSignal; agent?: unknown }) => ({
+      content: [{ type: 'text' as const, text: input.calls[0]!.name }],
+      isError: false,
+    }),
+  )
+  const executeBatch = vi.fn(
+    async (input: { calls: readonly { id: string; name: string }[]; signal: AbortSignal; agent?: unknown }) => {
+      const result = await execute(input)
+      return {
+        results: input.calls.map((call) => ({ callId: call.id, result })),
+        additionalContexts: [],
+        concluded: false,
+      }
+    },
+  )
   const services: Record<string, unknown> = {
     agentTeams: {
       tryMembership: (value: unknown) =>
@@ -260,17 +281,20 @@ async function setup(
           : value === agent
             ? membership.current
             : undefined,
+      // 0.2.3's compatibility seam requires the complete roster surface.
+      listMembers: () => [],
     },
     agents: {
       get: (id: string) => (id === 'lead' ? agent : id === 'team-root' ? rootAgent : undefined),
       withInitiator,
     },
     tools: {
-      schemas: (scope: unknown) =>
+      // 0.2.3-alpha.3 replaced `schemas()` with the registry's `getAll()`, which
+      // lists the selected root's entries (definitions, not bare schemas).
+      getAll: (scope: unknown) =>
         scope === agent ? [...definitions.values()].filter((definition) => !hidden.has(definition.name)) : [],
       get: (name: string, scope: unknown) => (scope === agent && !hidden.has(name) ? definitions.get(name) : undefined),
-      executionMode: () => ({ kind: 'exclusive' }),
-      execute,
+      execute: executeBatch,
     },
   }
   if (withSession) services.sessions = { get: (id: string) => (id === 'lead' ? currentAgent.session : undefined) }
@@ -452,11 +476,13 @@ describe('session-owned native Teams MCP bridge', () => {
 
   it('keeps real ToolRuntime exclusive calls behind pending calls and ahead of later parallel calls', async () => {
     const dsh = new CordisContext()
+    const projectionFiber = await dsh.plugin(SessionProjectionRegistry)
     const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
-    const runtimeFiber = await dsh.plugin(ToolRuntime)
+    const runtimeFiber = await installNativeToolRuntime(dsh)
     cleanup.push(async () => {
       await runtimeFiber.dispose()
       await systemPromptFiber.dispose()
+      await projectionFiber.dispose()
     })
     const started: string[] = []
     const phases = [
@@ -599,7 +625,12 @@ describe('session-owned native Teams MCP bridge', () => {
     newPrompt.abort()
     lease.endPrompt()
     expect(
-      dsh.tools.executionMode({
+      // 0.2.3-alpha.3 made the pipeline take the registry lookup it classifies
+      // through; the native root answers `executionMode` exactly as dispatch does.
+      new ToolExecutionPipeline(dsh, {
+        get: (name, scope) => dsh.tools.get(name, scope),
+        reject: () => undefined,
+      }).executionMode({
         callId: 'mode-check' as never,
         name: 'work',
         arguments: { phase: 'exclusive' },
@@ -611,11 +642,13 @@ describe('session-owned native Teams MCP bridge', () => {
 
   it('reports terminal evidence only after real successful concludesTurn execution', async () => {
     const dsh = new CordisContext()
+    const projectionFiber = await dsh.plugin(SessionProjectionRegistry)
     const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
-    const runtimeFiber = await dsh.plugin(ToolRuntime)
+    const runtimeFiber = await installNativeToolRuntime(dsh)
     cleanup.push(async () => {
       await runtimeFiber.dispose()
       await systemPromptFiber.dispose()
+      await projectionFiber.dispose()
     })
     dsh.tools.register(
       defineTool({
@@ -1272,7 +1305,7 @@ describe('session-owned native Teams MCP bridge', () => {
 
     expect(result.isError).not.toBe(true)
     expect(execute).toHaveBeenCalledTimes(1)
-    expect(execute.mock.calls[0]?.[0]).toMatchObject({ name: 'wait_agent' })
+    expect(execute.mock.calls[0]?.[0]).toMatchObject({ calls: [expect.objectContaining({ name: 'wait_agent' })] })
   })
 
   it('accepts the legacy initialize revision over Node Streamable HTTP', async () => {
@@ -1393,7 +1426,9 @@ describe('session-owned native Teams MCP bridge', () => {
     expect((await lease.permission(permission(name)))?.outcome).toEqual({ outcome: 'selected', optionId: 'yes' })
     await client.callTool({ name, arguments: { query: 'test' } })
     expect(execute).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'project_lookup', arguments: { query: 'test' } }),
+      expect.objectContaining({
+        calls: [expect.objectContaining({ name: 'project_lookup', arguments: JSON.stringify({ query: 'test' }) })],
+      }),
     )
     expect((await client.callTool({ name: 'bash' })).isError).toBe(true)
     const dshToolBridgeKey = createDshToolBridgeKey()
@@ -1545,7 +1580,7 @@ describe('session-owned native Teams MCP bridge', () => {
     hidden.add('present')
     expect(await createDshToolBridge(ctx, 'lead', {})).toBeUndefined()
     expect(definitions.has('present')).toBe(true)
-    expect((services.tools as { schemas(scope?: unknown): unknown[] }).schemas()).toEqual([])
+    expect((services.tools as { getAll(scope?: unknown): unknown[] }).getAll()).toEqual([])
   })
   it('leaves a same-name custom spawn tool unchanged outside a native Team', async () => {
     const { client, lease, tools, execute } = await setup(undefined, ['spawn_teammate'], false)
@@ -1555,7 +1590,11 @@ describe('session-owned native Teams MCP bridge', () => {
     lease.beginPrompt(new AbortController().signal)
     const args = { name: 'custom', provider: 'custom-provider', model: 'custom-model', context: 'fork' }
     expect((await client.callTool({ name: 'spawn_teammate', arguments: args })).isError).not.toBe(true)
-    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ name: 'spawn_teammate', arguments: args }))
+    expect(execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        calls: [expect.objectContaining({ name: 'spawn_teammate', arguments: JSON.stringify(args) })],
+      }),
+    )
   })
   it('publishes only model-visible schemas and invalidates the key when those schemas change', async () => {
     const fixture = await setup(undefined, ['file_read', 'file_write'], false)
@@ -1588,14 +1627,16 @@ describe('session-owned native Teams MCP bridge', () => {
     'uses official assembled %s schemas as the bridge directory and preserves ToolRuntime execution limits',
     async (mode) => {
       const dsh = new CordisContext()
+      const projectionFiber = await dsh.plugin(SessionProjectionRegistry)
       const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
       const ptcFiber = mode === 'native' ? undefined : await dsh.plugin(BridgeFakePtcRuntime)
-      const runtimeFiber = await dsh.plugin(ToolRuntime, { mode })
+      const runtimeFiber = mode === 'native' ? await installNativeToolRuntime(dsh) : await installPtcToolRuntime(dsh)
       dsh.provide('workingDirectory', { ensure: async () => process.cwd() } as never)
       cleanup.push(async () => {
         await runtimeFiber.dispose()
         await ptcFiber?.dispose()
         await systemPromptFiber.dispose()
+        await projectionFiber.dispose()
       })
       const runtime = dsh.tools
       let executions = 0
@@ -1661,9 +1702,9 @@ describe('session-owned native Teams MCP bridge', () => {
         expect(lease.instructions).toContain('host-provided SDK instructions')
       }
       lease.beginPrompt(new AbortController().signal)
-      const result = await runtime.execute({
+      const result = await executeSingleToolCall(runtime, {
         signal: new AbortController().signal,
-        callId: ToolCallId(`bridge-${mode}`),
+        callId: `bridge-${mode}`,
         name: 'file_read',
         arguments: { path: '/tmp/file' },
         agent: agent as never,
@@ -2085,8 +2126,9 @@ describe('session-owned native Teams MCP bridge', () => {
     })
     expect(execute).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
-        name: 'file_write',
-        arguments: { path: '/workspace/target.txt' },
+        calls: [
+          expect.objectContaining({ name: 'file_write', arguments: JSON.stringify({ path: '/workspace/target.txt' }) }),
+        ],
         agent,
       }),
     )

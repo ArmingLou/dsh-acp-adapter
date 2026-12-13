@@ -2,20 +2,21 @@
 import { createHash } from 'node:crypto'
 import {
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   SessionLogOffset,
   SessionSeq,
+  checkSessionLog,
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createSessionFormatCatalogWithChildren } from '@deepseek-ai/dsh-session-format-catalog'
 import { releasedV3SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { foldSubagentDescriptor, SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 import type { OneShotSubagentDescriptorData } from '@deepseek-ai/dsh-subagent'
 import type { AssistantMessage, UserMessage } from '@deepseek-ai/dsh-llm'
-import { AssistantStreamAccumulator } from '@deepseek-ai/dsh-llm'
-import { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import { AssistantStreamAccumulator, MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionAlreadyExistsError, SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { AcpActivityRecord, AcpSidecar } from '../../persistence/sidecar.ts'
@@ -231,7 +232,10 @@ function transcriptLog(
   if (foldSubagentDescriptor(events)?.mode !== 'one-shot')
     throw new Error('ACP_SUBAGENT_TRANSCRIPT_INVALID: projected child must remain read-only')
   if (header.version === SESSION_FORMAT_VERSION) {
-    const validated = Session.fromRestore(header.id, events, header, SessionLogOffset(0), 'detached')
+    const validated = Session.fromData(
+      new ArraySessionData(checkSessionLog(header.id, header, events, SessionLogOffset(0), 'detached')),
+      { mode: 'restore' },
+    )
     if (validated.deriveMessages().length !== 2)
       throw new Error('ACP_SUBAGENT_TRANSCRIPT_INVALID: projected task/result were not admitted')
   }

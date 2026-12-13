@@ -2,20 +2,22 @@ import { afterEach, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context, type Fiber } from '@deepseek-ai/cordis'
+import { Context, Service, type Fiber } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { createAcpSidecar, type AcpBindingData } from '../../../src/persistence/sidecar.ts'
 import { acpExecutionProjection } from '../../../src/host/composition/session-facts.ts'
 import { installAcpBackendGuard } from '../../../src/host/composition/backend-guard.ts'
 import { createToolApprovalPolicyReader } from '../../../src/host/subagent/tool-approval-policy.ts'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -48,6 +50,15 @@ async function send(agent: Agent): Promise<void> {
 }
 
 type ResidualBinding = 'owned' | 'removed' | 'outdated'
+type ModelSelectionState = { lastUsed?: { provider?: string }; pending?: { provider?: string } }
+
+/** The deprecated keyed read is still the published way to inspect another unit. */
+function modelSelection(
+  ctx: Context,
+  session: Parameters<typeof ctx.sessionProjections.stateOf>[0],
+): ModelSelectionState | undefined {
+  return ctx.sessionProjections.stateOf(session, 'modelSelection') as ModelSelectionState | undefined
+}
 
 async function setup(residual: ResidualBinding) {
   const ctx = new Context()
@@ -60,12 +71,13 @@ async function setup(residual: ResidualBinding) {
   })
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
-  await ctx.plugin(ToolRuntime)
+  await installNativeToolRuntime(ctx)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AgentLoop, { agents: [] })
-  ctx.sessionProjections.register(acpExecutionProjection)
+  await ctx.sessionProjections.register(acpExecutionProjection)
   const dispose = () => () => {}
   ctx.provide('typert', {
     lookups: { configure: dispose },
@@ -79,7 +91,17 @@ async function setup(residual: ResidualBinding) {
   } as never)
   // The public Session Controller owns its model projection and delegates
   // selectModel to the published SessionCommandController implementation.
-  const controller = new SessionController(ctx, {})
+  ctx.provide('sessionQuery', {
+    getListMetadata: () => ({ blank: false, updatedAt: 0 }),
+    listSessions: async () => [],
+  } as never)
+  ctx.provide('remoteAccess', { allows: () => true } as never)
+  ctx.provide('workspaceRegistry', { archivedSessionIds: [], get: () => undefined } as never)
+  ctx.provide('attachments', { imageLimits: {} } as never)
+  ctx.provide('fs', {} as never)
+  ctx.provide('typertGateway', {} as never)
+  const controller = new SessionController(ctx, {} as never)
+  await controller[Service.init]?.call(controller)
   const llm = new LocalAdapter()
   ctx.llm.registerAdapter(['acp-old', 'deepseek', 'acp-child'], llm)
   const mountGuard = (): Fiber => ctx.plugin((scope) => installAcpBackendGuard(scope, { sidecar }))
@@ -140,7 +162,7 @@ it.each(['owned', 'removed', 'outdated'] as const)(
     await h.controller.selectModel({ sessionId: h.parent.id, provider: 'deepseek', model: 'local' })
     await send(h.parent)
     expect(h.llm.calls).toEqual(['acp-old', 'deepseek'])
-    expect(h.ctx.sessionProjections.stateOf(h.parent.session, 'modelSelection')?.lastUsed?.provider).toBe('deepseek')
+    expect(modelSelection(h.ctx, h.parent.session)?.lastUsed?.provider).toBe('deepseek')
     await h.mountGuard()
     await send(h.parent)
     expect(h.llm.calls).toEqual(['acp-old', 'deepseek', 'deepseek'])
@@ -155,7 +177,7 @@ it.each(['owned', 'removed', 'outdated'] as const)(
   async (residual) => {
     const h = await setup(residual)
     await h.controller.selectModel({ sessionId: h.parent.id, provider: 'deepseek', model: 'local' })
-    expect(h.ctx.sessionProjections.stateOf(h.parent.session, 'modelSelection')).toMatchObject({
+    expect(modelSelection(h.ctx, h.parent.session)).toMatchObject({
       lastUsed: { provider: 'acp-old' },
       pending: { provider: 'deepseek' },
     })

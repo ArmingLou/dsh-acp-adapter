@@ -45,12 +45,22 @@ describe('Codex subprocess loopback MCP routing', () => {
     const profile = config()
     const before = structuredClone(profile)
     const createMcpLease = vi.fn(async () => undefined)
-    const launch = await prepareAgentLaunch('codex', profile, '/workspace', subprocess, createMcpLease)
-    expect(launch.env).toEqual({ NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' })
-    expect(launch.spawnPlan?.env).toEqual(launch.env)
-    expect(launch.argv).toEqual(['custom-codex-acp', '--acp'])
-    expect(createMcpLease).not.toHaveBeenCalled()
-    expect(profile).toEqual(before)
+    const saved = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy }
+    delete process.env.NO_PROXY
+    delete process.env.no_proxy
+    try {
+      const launch = await prepareAgentLaunch('codex', profile, '/workspace', subprocess, createMcpLease)
+      expect(launch.env).toEqual({ NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' })
+      expect(launch.spawnPlan?.env).toEqual(launch.env)
+      expect(launch.argv).toEqual(['custom-codex-acp', '--acp'])
+      expect(createMcpLease).not.toHaveBeenCalled()
+      expect(profile).toEqual(before)
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
   })
 
   it.each(['NO_PROXY', 'no_proxy'] as const)('preserves a sole inherited %s list in both cases', async (key) => {

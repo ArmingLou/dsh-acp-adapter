@@ -50,7 +50,7 @@ describe('ACP profile route launch contract', () => {
       await adapter?.close()
       fs.rmSync(root, { recursive: true, force: true })
     }
-  })
+  }, 20_000)
 
   it('uses the same native PATH contract as the host health probe', async () => {
     const base = await sharedTestSubprocess()

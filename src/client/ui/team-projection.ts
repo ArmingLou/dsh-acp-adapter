@@ -1,4 +1,4 @@
-import type { TeamMemberProjection, TeamProjection } from '@deepseek-ai/dsh-experimental-agent-team/client'
+import type { TeamMemberProjection, TeamProjection } from './team-projection-types.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
 export type TeamRoster =

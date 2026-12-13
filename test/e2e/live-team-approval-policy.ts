@@ -4,16 +4,16 @@ import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import type {} from '@deepseek-ai/dsh-experimental-agent-team'
 import type {} from '@deepseek-ai/dsh-shell'
 import type {} from '@deepseek-ai/dsh-tools'
+import { legacyTeams } from '../../src/host/teams/legacy-team.ts'
 
 /** Exact-call native escalation preconditions, never an approval answerer or a production policy. */
 export function installLiveTeamApprovalPolicy(
   ctx: Context,
   { lead, memberName, command, token }: { lead: Agent; memberName: string; command: string; token: string },
 ) {
-  const bash = ctx.tools.schemas(lead).find((tool) => tool.name === 'bash')
+  const bash = ctx.tools.getAll(lead).find((tool) => tool.name === 'bash')
   const properties = bash?.parameters.properties
   const permissions =
     properties !== null && typeof properties === 'object' && 'sandbox_permissions' in properties
@@ -29,7 +29,7 @@ export function installLiveTeamApprovalPolicy(
   let approvalAtAdmission: 'ask' | 'never' | null | undefined
   const violations: string[] = []
   const disposeCreated = ctx.on('agent/created', ({ agent }) => {
-    const membership = ctx.agentTeams.tryMembership(agent)
+    const membership = legacyTeams(ctx)?.tryMembership(agent)
     if (membership?.role !== 'teammate' || membership.root !== lead || membership.name !== memberName) return
     if (member !== undefined) throw new Error('LIVE_TEAM_APPROVAL_DUPLICATE_MEMBER')
     // Record native delegation before any explicit test-only escalation setup.

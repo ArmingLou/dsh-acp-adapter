@@ -300,7 +300,7 @@ function acpProbeFailure(
     message: string,
   ): { kind: AcpErrorKind; error: LlmError; phase: AcpProbePhase | undefined } => ({
     kind,
-    error: new LlmError(message, 'ACP_PROBE_FAILED', { cause: error }),
+    error: LlmError.fromFailure({ message: message, code: 'ACP_PROBE_FAILED' }, { cause: error }),
     phase,
   })
   if (error instanceof AcpClientError) {
@@ -390,10 +390,7 @@ export class AcpStubAdapter extends LlmAdapter {
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     const config = this.options.agents().get(provider)
     if (config === undefined) {
-      throw new LlmError(
-        `ACP provider "${provider}" is no longer configured; refresh the model catalog`,
-        'ACP_UNKNOWN_PROVIDER',
-      )
+      throw LlmError.fromFailure({ message: `ACP provider "${provider}" is no longer configured; refresh the model catalog`, code: 'ACP_UNKNOWN_PROVIDER' }, )
     }
     const key = acpProbeConfigKey(config)
     const cached = this.cache.get(provider)
@@ -423,10 +420,7 @@ export class AcpStubAdapter extends LlmAdapter {
    * normalizes the throw into a terminal stream failure).
    */
   override stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
-    throw new LlmError(
-      'An ACP provider does not execute through the native model-call path. Select the ACP model for a new session instead',
-      'ACP_STUB_ROUTE',
-    )
+    throw LlmError.fromFailure({ message: 'An ACP provider does not execute through the native model-call path. Select the ACP model for a new session instead', code: 'ACP_STUB_ROUTE' }, )
   }
 
   /** Drop probe outcomes and retained catalogs so an explicit re-check starts fresh. */

@@ -27,10 +27,56 @@ import { initProfile, loadProfileDirectory, loadLayeredEnv } from '@deepseek-ai/
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-experimental-agent-team'
 import type {} from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-agent-team'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-tools'
+
+/**
+ * Pre-0.2.3 experimental Agent Team surface.
+ *
+ * `@deepseek-ai/dsh-experimental-agent-team` and its profile bundle are no
+ * longer published at 0.2.3-alpha.3: the host replaced the membership roster
+ * and direct Team messages with the task board in `@deepseek-ai/dsh-agent-team`
+ * (`isEnabled` / `createTask` / `listTasks` / `updateTask`). This lane still
+ * drives the removed scenario end to end, so it declares the surface it reads
+ * locally instead of importing it; the runtime probe below fails loudly rather
+ * than pretending the roster exists. Re-designing this lane against the task
+ * board is a separate change (it needs a live upstream to validate).
+ */
+interface LegacyTeamMemberView {
+  readonly id: string
+  readonly role: string
+  readonly name: string
+  readonly status: string
+}
+interface LegacyTeamRoster {
+  listMembers(caller: { readonly id: string }): LegacyTeamMemberView[]
+}
+interface LegacyTeamQueuedMessage {
+  readonly id: string
+  readonly senderId: string
+  readonly targetId: string
+  readonly content: readonly { readonly type: string; readonly text: string }[]
+}
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap {
+    /** Removed upstream in DSH 0.2.3-alpha.3 (experimental Team mailbox). */
+    'team/message/queued': { readonly message: LegacyTeamQueuedMessage }
+    /** Removed upstream in DSH 0.2.3-alpha.3 (experimental Team mailbox). */
+    'team/message/delivered': { readonly messageId: string; readonly targetId: string }
+  }
+}
+
+/** Read the removed roster, failing with the reason instead of a bare property read. */
+function legacyTeamRoster(context: { get(name: string, strict?: boolean): unknown }): LegacyTeamRoster {
+  const service = context.get('agentTeams', false) as Partial<LegacyTeamRoster> | undefined
+  if (service === undefined || typeof service.listMembers !== 'function')
+    throw new Error(
+      'LIVE_LEGACY_AGENT_TEAM_UNAVAILABLE: the experimental Agent Team roster (listMembers) was removed in DSH 0.2.3-alpha.3; re-design this lane against the task-board Team API',
+    )
+  return service as LegacyTeamRoster
+}
 
 const executable = process.argv[2]
 if (typeof executable !== 'string' || executable.length === 0) throw new Error('LIVE_CONFIG_EXECUTABLE_REQUIRED')
@@ -903,7 +949,7 @@ try {
       () => executions.some((e) => e.sessionId === lead.id && e.name === 'spawn_teammate' && e.success),
       `lead ${index} spawn`,
     )
-    const members = ctx.agentTeams.listMembers(lead)
+    const members = legacyTeamRoster(ctx).listMembers(lead)
     assert.equal(members.length, 2, 'Exactly one real teammate per lead')
     const member = members.find((m) => m.role === 'teammate')!
     roles.set(member.id, `member-${index}`)
@@ -936,7 +982,13 @@ try {
         }),
       `lead ${index} consumes teammate message and replies`,
     )
-    await wait(() => ctx.agentTeams.listMembers(lead).every((m) => m.status === 'inactive'), `team ${index} idle`)
+    await wait(
+      () =>
+        legacyTeamRoster(ctx)
+          .listMembers(lead)
+          .every((m) => m.status === 'inactive'),
+      `team ${index} idle`,
+    )
     assert.ok(
       !received.some((m) => m.senderId === member.id && m.targetId !== lead.id),
       'Teammate must not send to another lead',
@@ -975,22 +1027,26 @@ try {
   )
   for (const { handle, index } of leads) {
     const lead = handle.agent
-    const member = ctx.agentTeams.listMembers(lead).find((candidate) => candidate.role === 'teammate')!
+    const member = legacyTeamRoster(ctx)
+      .listMembers(lead)
+      .find((candidate) => candidate.role === 'teammate')!
     assert.ok(
       !received.some((message) => message.senderId === member.id && message.targetId !== lead.id),
       `Teammate ${index} must not message another Team`,
     )
   }
   for (const { handle } of leads) {
-    const member = ctx.agentTeams.listMembers(handle.agent).find((candidate) => candidate.role === 'teammate')!
+    const member = legacyTeamRoster(ctx)
+      .listMembers(handle.agent)
+      .find((candidate) => candidate.role === 'teammate')!
     assertDevinTeamModelRoutes(model.id, modelRoutes.get(handle.agent.id), modelRoutes.get(member.id))
   }
   assertLiveBudget()
   assert.equal(failures.length, 0, 'LIVE_TURN_FAILURES_PRESENT')
   assert.equal(toolBudget.violation, undefined)
   assert.notEqual(
-    ctx.agentTeams.listMembers(leads[0]!.handle.agent)[1]!.id,
-    ctx.agentTeams.listMembers(leads[1]!.handle.agent)[1]!.id,
+    legacyTeamRoster(ctx).listMembers(leads[0]!.handle.agent)[1]!.id,
+    legacyTeamRoster(ctx).listMembers(leads[1]!.handle.agent)[1]!.id,
   )
   stopLiveBudget()
   for (const { handle } of leads) await handle.dispose()

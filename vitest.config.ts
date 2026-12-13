@@ -45,6 +45,16 @@ export default defineConfig({
       ),
       // React 与 UI primitives 由宿主模块表提供。普通测试使用元素树替身；
       // 真实渲染、effects 和交互由加载已构建插件的浏览器 E2E 验证。
+      // 0.2.3-alpha.3 publishes the slot registry only as a browser loader
+      // wrapper (lib/client.js) plus source; the package root is the empty
+      // `apply` host stub. Tests run the shipped source, which has type-only
+      // imports, so SlotCore is the same implementation the browser bundle carries.
+      '@deepseek-ai/dsh-client-ui-slots/client': fileURLToPath(
+        new URL('./node_modules/@deepseek-ai/dsh-client-ui-slots/src/client/index.ts', import.meta.url),
+      ),
+      '@deepseek-ai/dsh-client-ui-slots': fileURLToPath(
+        new URL('./node_modules/@deepseek-ai/dsh-client-ui-slots/src/client/index.ts', import.meta.url),
+      ),
       '@deepseek-ai/dsh-client-ui-primitives': fileURLToPath(new URL('./test/ui-primitives-stub.mjs', import.meta.url)),
       react: fileURLToPath(new URL('./test/react-stub.mjs', import.meta.url)),
     },

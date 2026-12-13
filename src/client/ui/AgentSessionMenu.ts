@@ -117,8 +117,8 @@ export function AgentSessionMenu({
       align,
       items,
       listClassName: css.menuList,
-      // Pane heights differ; let native positioning remeasure on each render.
-      getAnchorRect: () => anchor.current?.getBoundingClientRect() ?? null,
+      // CSS anchor positioning follows the trigger through scrolling and resize.
+      anchorRef: anchor,
       selectedId: group?.choices.find((choice) => choice.current)?.id,
       onClose: () => onOpenChange(false),
       onSelect: (id: string) => {

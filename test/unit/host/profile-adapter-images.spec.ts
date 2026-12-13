@@ -9,15 +9,16 @@ import {
 } from '@deepseek-ai/dsh-attachment'
 import LlmRuntime, { createUserMessage, markAgentLoopRequest, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import { detachedSession } from '../../support/session-factory.ts'
 import { AcpProfileAdapter } from '../../../src/host/composition/profile-adapter.ts'
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
 import type { AcpSidecar } from '../../../src/persistence/sidecar.ts'
 import type { DispatchLedgerStore, DispatchRecord } from '../../../src/runtime/session/dispatch-ledger.ts'
 import { withSessionFacts } from '../../support/session-facts.ts'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 
 const provider = 'acp-images'
 const cleanup: Array<() => unknown | Promise<unknown>> = []
@@ -50,8 +51,9 @@ async function harness() {
   const ctx = new Context()
   const fibers = [
     await ctx.plugin(LlmRuntime),
+    await ctx.plugin(SessionProjectionRegistry),
     await ctx.plugin(SystemPrompt, {}),
-    await ctx.plugin(ToolRuntime),
+    await installNativeToolRuntime(ctx),
     await ctx.plugin(AgentRegistry),
   ]
   cleanup.push(async () => {
@@ -163,7 +165,7 @@ async function harness() {
     imageSupported: boolean | undefined,
     content: ContentBlock[] = [{ type: 'text', text: 'Begin' }],
   ) => {
-    const session = Session.create(SessionId(id))
+    const session = detachedSession(id)
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 0 })
     const message = createUserMessage({ source: { kind: 'user' }, content })
@@ -176,7 +178,7 @@ async function harness() {
       options: { provider, model: 'model-a' },
       inbox: { nextStep: [], nextTurn: [] },
     } as unknown as Agent
-    const detach = ctx.agents.enter(agent, undefined)
+    const detach = ctx.agents.enter(agent)
     cleanup.push(detach)
     views.set(
       id,

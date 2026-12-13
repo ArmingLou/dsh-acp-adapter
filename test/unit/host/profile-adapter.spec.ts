@@ -3,17 +3,20 @@ import { describe, expect, it } from 'vitest'
 import { BlockAssembler, createUserMessage, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { AcpProfileAdapter } from '../../../src/host/composition/profile-adapter.ts'
 import { acpProbeConfigKey } from '../../../src/domain/session/agent-config.ts'
 import type { AcpAgentConfig } from '../../../src/domain/session/agent-config.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
+import { createStoredSession } from '../../support/session-factory.ts'
 import { AcpRemoteService } from '../../../src/remote/service.ts'
 import type { DispatchLedgerStore, DispatchRecord } from '../../../src/runtime/session/dispatch-ledger.ts'
 import type { AcpSidecar } from '../../../src/persistence/sidecar.ts'
 import { acpExecutionProjection, acpSessionView } from '../../../src/host/composition/session-facts.ts'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 
 const profile = (command = 'agent', env: Record<string, string> = {}): AcpAgentConfig => ({
   name: 'Test',
@@ -194,12 +197,17 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     async (mode) => {
       const ctx = new Context()
       await ctx.plugin(SessionStore)
+      await ctx.plugin(MemorySessionData)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt, {})
-      await ctx.plugin(ToolRuntime)
+      // 0.2.3-alpha.3 resolves every tool read through the scope's selected root
+      // registry (`getAll()` throws without one), so a composition that registers
+      // tools must load a root. The wire mode below only changes the tool list the
+      // adapter projects, not this composition.
+      await installNativeToolRuntime(ctx)
       ctx.sessionProjections.register(acpExecutionProjection)
       try {
-        const native = ctx.sessions.create(SessionId('native-before-acp'), { meta: { cwd: '/workspace' } })
+        const native = await createStoredSession(ctx, 'native-before-acp', { cwd: '/workspace' })
         ctx.provide('workingDirectory', { get: () => '/workspace' } as never)
         const appendContext = (kind: string, text: string) => {
           const message = createUserMessage({

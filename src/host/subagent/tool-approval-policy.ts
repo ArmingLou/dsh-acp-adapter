@@ -1,10 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-experimental-agent-team'
 import type { AcpSidecar } from '../../persistence/sidecar.ts'
 import type { AcpToolApprovalPolicySnapshot } from '../../contract/remote.ts'
 import { acpAgentIdFromRoute } from '../../domain/session/agent-config.ts'
+import { readModelSelection } from '../composition/projection-read.ts'
+import { legacyTeams } from '../teams/legacy-team.ts'
 
 /** ACP transport approval preferences are separate from native delegated tool authority. */
 export function createToolApprovalPolicyReader(
@@ -30,7 +31,7 @@ export function createToolApprovalPolicyReader(
     if (header === undefined) throw new Error('ACP_TOOL_APPROVAL_SESSION_UNAVAILABLE')
     if (nativeParent && session !== undefined) {
       const committedProvider =
-        ctx.sessionProjections.stateOf(session, 'modelSelection')?.lastUsed?.provider ??
+        readModelSelection(ctx, session)?.lastUsed?.provider ??
         session.requestHeader?.()?.config.provider
       // A native request may have completed while this plugin was disabled.
       // Its old ACP binding and preference no longer govern a new child's
@@ -40,11 +41,11 @@ export function createToolApprovalPolicyReader(
     }
     const binding = await sidecar.readLatestBinding(sessionId as never)
     if (binding?.status === 'outdated') throw new Error('ACP_TOOL_APPROVAL_POLICY_UNAVAILABLE')
-    const selected = session === undefined ? undefined : ctx.sessionProjections.stateOf(session, 'modelSelection')
+    const selected = session === undefined ? undefined : readModelSelection(ctx, session)
     const agent = ctx.get('agents', false)?.get(sessionId as never)
     const provider =
       binding?.binding.provider ??
-      selected?.pending?.provider ??
+      selected?.next?.provider ??
       selected?.lastUsed?.provider ??
       session?.requestHeader?.()?.config.provider ??
       agent?.options.provider ??
@@ -59,7 +60,7 @@ export function createToolApprovalPolicyReader(
         return { sessionId, policy: defaultPolicy(), source: 'session', editable: false }
       throw new Error('ACP_TOOL_APPROVAL_SESSION_NOT_ACP')
     }
-    const teams = ctx.get('agentTeams', false)
+    const teams = legacyTeams(ctx)
     const membership = agent === undefined ? undefined : teams?.tryMembership(agent)
     let root: Agent | undefined
     let teamId: string | undefined

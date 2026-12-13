@@ -56,7 +56,17 @@ function harness() {
     get: (id: string) => live.get(id),
     isOwnedBy: (id: string, owner: Agent) => owners.get(id) === owner,
   }
-  const projections = { snapshot: (session: Agent['session']) => ({ values: facts.get(session.id) }) }
+  const projections = {
+    snapshot: (session: Agent['session']) => ({
+      values: {
+        ...facts.get(session.id),
+        // 0.2.3 proves lineage through the parent's durable subagent catalog.
+        // The catalog names the exact live parent instance, so a replaced or
+        // vanished owner stops backing its children.
+        subagentCatalog: [...owners].filter(([, parent]) => parent === live.get(session.id)).map(([id]) => ({ id })),
+      },
+    }),
+  }
   const ctx = {
     get: (name: string) =>
       name === 'agents'
@@ -67,6 +77,7 @@ function harness() {
             ? {
                 tryMembership: (agent: Agent) =>
                   teamNames.has(agent.id) ? { role: 'teammate', name: teamNames.get(agent.id) } : undefined,
+                listMembers: () => [],
               }
             : undefined,
   } as unknown as Context
