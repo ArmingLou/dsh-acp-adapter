@@ -4,6 +4,56 @@
 
 User-facing changes and upgrade notes. See [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for publication dates, exact installation instructions, and checksums. Historical entries were reconstructed from tag diffs; npm packages were not republished.
 
+## 0.2.1-rc.2.7
+
+### 中文
+
+- 兼容 DSH `0.2.3-alpha.3`：开发目标、peer 版本与 `engines.dsh` 一并升到该版本；Cordis 4.2、`cordis-plugin-group`/`cordis-plugin-loader`、`schemastery` 跟随宿主升到 `-alpha.2`。
+- 工具执行器层被宿主移除：`tools.schemas()` / `tools.executable()` / `tools.resolve()` / `ResolvedToolSet` 在 0.2.3-alpha.3 全都不存在，桥接改为从 `tools.getAll()` / `tools.get()` 读目录、直接用批次派发（不再持有并释放工具集），条件注册的 `web_search` / `web_fetch` 仍按当前注册表准入。
+- `getAll()` 在没有 root registry 的组合里会抛 `ToolRegistryUnavailableError`：目录探测与技能目录投影都按「无工具」处理，不再让探测异常冒泡到调用方。
+- 程序化传输（PTC）的 root 只列 `run_code` 一项，技能入口因此改按「`skill` 或 `run_code` 在列」判定，避免 PTC 会话丢掉技能目录。
+- 原生工具卡片转发 0.2.3-alpha.3 新增的必需属性 `inspectRequest`，与宿主 Chat 席位授予的检查权限保持一致。
+- slot 注册表（`SlotCore`）随宿主移到 `@deepseek-ai/dsh-client-ui-slots/client`，包根只剩空的 `apply`：单测改为执行随包发布的同一份源码。
+- `devin` 实时验证线所依赖的实验性 Agent Team（`listMembers`）在 0.2.3-alpha.3 已移除，该线现在明确以 `LIVE_LEGACY_AGENT_TEAM_UNAVAILABLE` 失败，等待按任务板 Team API 重做。
+- 无用户可见行为变化；升级后需重启 dsh 使新宿主类型/协议生效。
+
+### English
+
+- Compatible with DSH `0.2.3-alpha.3`: the development target, peer versions and `engines.dsh` now name that release, and Cordis 4.2, `cordis-plugin-group` / `cordis-plugin-loader` and `schemastery` follow the host to `-alpha.2`.
+- The host removed the tool executor layer: `tools.schemas()`, `tools.executable()`, `tools.resolve()` and `ResolvedToolSet` are gone, so the bridge reads its directory from `tools.getAll()` / `tools.get()` and dispatches the batch directly instead of holding and releasing a resolved set; conditionally registered `web_search` / `web_fetch` still admit against the current registry.
+- `getAll()` throws `ToolRegistryUnavailableError` in a composition without a root registry: both the directory probe and the skill-catalog projection treat that as "no tools" instead of letting the probe error reach the caller.
+- A program transport (PTC) lists only its `run_code` root entry, so the skill entry point is now read as "`skill` or `run_code` is listed", keeping the skill catalog on PTC sessions.
+- Native tool cards forward the new required `inspectRequest` owner, matching the inspection access the host Chat seat grants.
+- The slot registry (`SlotCore`) moved to `@deepseek-ai/dsh-client-ui-slots/client` with only an empty `apply` left at the package root: unit tests now execute the same shipped source.
+- The experimental Agent Team (`listMembers`) behind the `devin` live lane is gone in 0.2.3-alpha.3; that lane now fails explicitly with `LIVE_LEGACY_AGENT_TEAM_UNAVAILABLE` pending a re-design against the task-board Team API.
+- No user-visible behavior change; restart dsh after upgrading so the new host types/protocols take effect.
+
+## 0.2.1-rc.2.6
+
+### 中文
+
+- 兼容 DSH `0.2.3-alpha.2`：开发目标、peer 版本与 `engines.dsh` 一并升到该版本，`engines.node` 跟随宿主改为 `^24.22.3 || >=26.13.1`（Node 22 不再支持）。
+- 迁移到 Cordis 4.2：`ctx.root` 改用 `ctx[Context.root]`（6 处），否则读取会抛 `cannot get property "root" without inject`。
+- `@deepseek-ai/dsh-llm/brand` 子路径已移除，`MessageId` 改从包根导入；`SessionStatusSnapshot` 改从 `@deepseek-ai/dsh-client-ui-session-status/client` 导入，并新增对应开发依赖。
+- 原生工具桥接按 0.2.3 的「步骤准入」取 `ResolvedToolSet` 再 `tools.execute`：条件注册的工具（`web_search` / `web_fetch`）此前会被判为 `UNKNOWN_TOOL`，现在与宿主模型步骤一致地准入并在单次调用后释放。
+- PTC 模式的 `run_code` 从注册表移到 executor-owned：桥接仍从 **assembled schemas** 里识别并列出它，为它合成仅用于目录/派发的定义，并由 executor 执行；native 与 ptc 两种目录不再因注册表差异丢掉 lease。
+- 步骤准入在宿主未提供 `tools.resolve()` 时（测试替身、诊断宿主）回退为普通 batch，不再因缺少优化入口把调用误报为工具错误。
+- 外部权限提问在等待人工回答期间重新读取 subagent 运行时归属；归属变化立即以 `ASK_ABORTED` 失败，迟到的回答不会写回已改挂或已替换的子会话。
+- 已接受的 parent flush 若跨过组合拆除（投影注册先被释放），`turnOpen` 回退为按 Session 日志折叠 `turn/start`/`turn/end`，不再中断排空事务。
+- 无行为变化；升级后需重启 dsh 使新宿主类型/协议生效。
+
+### English
+
+- Compatible with DSH `0.2.3-alpha.2`: the development target, peer versions and `engines.dsh` now name that release, and `engines.node` follows the host (`^24.22.3 || >=26.13.1`; Node 22 is no longer supported).
+- Migrated to Cordis 4.2: `ctx.root` becomes `ctx[Context.root]` (6 sites); the old read now throws `cannot get property "root" without inject`.
+- The removed `@deepseek-ai/dsh-llm/brand` subpath is replaced by the package-root `MessageId` import, and `SessionStatusSnapshot` now comes from `@deepseek-ai/dsh-client-ui-session-status/client` with its own development dependency.
+- The native tool bridge now obtains a `ResolvedToolSet` from step admission before `tools.execute`; conditionally registered tools (`web_search` / `web_fetch`) previously failed as `UNKNOWN_TOOL` and now admit exactly as a host model step does, releasing the set after the single call.
+- PTC's `run_code` moved from the registry to executor ownership: the bridge now recognizes it from the **assembled schemas**, lists it, and synthesizes a directory/dispatch-only definition while the executor executes it, so native and ptc directories both keep their lease.
+- Step admission falls back to the plain batch when the host exposes no `tools.resolve()` (service doubles, diagnostic hosts) instead of reporting the call as a tool error.
+- External permission questions re-read the subagent runtime ownership while the human decides; a changed ownership aborts with `ASK_ABORTED` so a late answer never lands on a re-parented or replaced child.
+- An accepted parent flush that outlives composition teardown (projection registration released first) now folds `turnOpen` from the Session log instead of failing the drain.
+- No behavior change; restart dsh after upgrading so the new host types/protocols take effect.
+
 ## 0.2.1-rc.2.5
 
 ### 中文

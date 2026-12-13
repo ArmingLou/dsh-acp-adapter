@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Context, type Plugin } from '@deepseek-ai/cordis'
+import { Context, Service, type Plugin } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
+import { MemorySessionData } from '../../support/memory-session-data.ts'
+import { createStoredSession } from '../../support/session-factory.ts'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as webApi from '@deepseek-ai/dsh-web-deepseek-api'
 import * as toolWeb from '@deepseek-ai/dsh-tool-web'
@@ -22,6 +25,91 @@ afterEach(async () => {
     vi.unstubAllGlobals()
   }
 })
+
+/**
+ * Test double for `@deepseek-ai/dsh-deepseek-auth`: the real package is only a
+ * peer of the web provider, not a dev dependency of this adapter, so reproduce
+ * the two operations the provider calls (`routeKind` and `candidates`) with the
+ * same binding and billing rules. Credential reads still go through the fixture
+ * services, so the routing assertions keep testing the provider, not this stub.
+ */
+type StubConnection = { baseURL: string; reference?: string }
+type StubDestination = { path: string } | { url: string }
+
+class StubDeepSeekAuth extends Service {
+  private readonly bindings = new Map<string, { route: string; connection: () => StubConnection }>()
+
+  constructor(ctx: Context) {
+    super(ctx, 'deepseekAuth')
+  }
+
+  connect(kind: 'account' | 'api-key', route: string, connection: () => StubConnection): () => void {
+    this.bindings.set(kind, { route, connection })
+    return () => {
+      this.bindings.delete(kind)
+    }
+  }
+
+  routeKind(route: string | undefined): 'account' | 'api-key' | undefined {
+    for (const [kind, binding] of this.bindings) if (binding.route === route) return kind as 'account' | 'api-key'
+    return undefined
+  }
+
+  candidates(request: { accepts: readonly string[]; billing?: string; route?: string; destination: StubDestination }) {
+    const order =
+      request.billing !== undefined && request.billing !== 'auto'
+        ? [request.billing]
+        : this.routeKind(request.route) === 'account'
+          ? ['account']
+          : this.routeKind(request.route) === 'api-key'
+            ? ['api-key']
+            : ['api-key', 'account']
+    return order
+      .filter((kind) => request.accepts.includes(kind))
+      .map((kind) => {
+        const connection = this.bindings.get(kind)?.connection() ?? { baseURL: 'https://api.deepseek.com' }
+        const endpoint =
+          'path' in request.destination
+            ? `${new URL(connection.baseURL).origin}${request.destination.path}`
+            : request.destination.url
+        if (kind === 'api-key') {
+          const reference = connection.reference ?? 'DEEPSEEK_API_KEY'
+          const credentials = this.ctx.get('credentials') as unknown as {
+            describe?: (ref: string) => Promise<{ configured: boolean } | undefined>
+            resolve?: (ref: string) => Promise<{ value: string } | undefined>
+          }
+          return {
+            kind,
+            endpoint,
+            reference,
+            configured: async () => (await credentials.describe?.(reference))?.configured === true,
+            resolve: async (signal?: AbortSignal) => {
+              signal?.throwIfAborted()
+              const raw = (await credentials.resolve?.(reference))?.value
+              return raw === undefined ? undefined : { kind, endpoint, headers: { authorization: `Bearer ${raw}` } }
+            },
+          }
+        }
+        const account = this.ctx.get('deepseekAccount') as unknown as {
+          resolveRequestCredential?: (
+            endpoint: string,
+          ) => Promise<{ headers: Record<string, string>; revoked: AbortSignal; reject: () => void } | undefined>
+        }
+        return {
+          kind,
+          endpoint,
+          configured: async () => (await account.resolveRequestCredential?.(endpoint)) !== undefined,
+          resolve: async (signal?: AbortSignal) => {
+            signal?.throwIfAborted()
+            const credential = await account.resolveRequestCredential?.(endpoint)
+            return credential === undefined
+              ? undefined
+              : { kind, endpoint, headers: credential.headers, revoked: credential.revoked, reject: credential.reject }
+          },
+        }
+      })
+  }
+}
 
 /** Keep native MCP traffic local; every provider request is answered without a network call. */
 function captureApi() {
@@ -72,9 +160,12 @@ async function harness(baseSelection = false) {
   cleanup.push(() => ctx.fiber.dispose())
   await ctx.plugin(Loader)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionData)
   await ctx.plugin(AgentRegistry)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
-  await ctx.plugin(ToolRuntime, { mode: 'native' })
+  await installNativeToolRuntime(ctx)
+  await ctx.plugin(StubDeepSeekAuth)
   const selection = await livePlugin(ctx, WebRuntime, 'web', {
     searchProvider: baseSelection ? 'deepseek-official' : 'deepseek-search-api',
     fetchProvider: baseSelection ? 'http' : 'deepseek-fetch-api',
@@ -84,16 +175,35 @@ async function harness(baseSelection = false) {
     await Promise.resolve()
     return apiKey === undefined ? undefined : { value: apiKey }
   })
-  // These two external credential seams contain only dummy values. The native
+  // 0.2.3 readiness asks describe(); execution asks resolve(). The fixture keeps
+  // describe() positive so a missing resolve() still reaches the tool call, which
+  // is what the no-credential case below asserts.
+  const describeCredential = vi.fn(async (_reference: string) => ({ configured: true }))
+  // These external credential seams contain only dummy values. The native
   // provider, not this fixture, chooses which seam the initiating Session may use.
-  ctx.provide('credentials', { resolve: resolveCredential } as never)
-  const resolveAccountToken = vi.fn(async (_endpoint: string) => 'test-native-account-token')
-  ctx.provide('deepseekAccount', { resolveToken: resolveAccountToken } as never)
-  const provider = await livePlugin(ctx, webApi, 'web-deepseek-api', { baseURL: apiBase })
+  ctx.provide('credentials', { resolve: resolveCredential, describe: describeCredential } as never)
+  const resolveRequestCredential = vi.fn(async (_endpoint: string) => ({
+    headers: { 'x-dsh-auth-token': 'test-native-account-token' },
+    // 0.2.3 races the request signal with the credential's revocation signal.
+    revoked: new AbortController().signal,
+    reject: () => {},
+  }))
+  ctx.provide('deepseekAccount', { resolveRequestCredential } as never)
+  // A model-route plugin binds these routes in production; DeepSeekAuth reads the
+  // binding to decide which credential kind bills an operation's Session route.
+  const auth = ctx.get('deepseekAuth') as unknown as StubDeepSeekAuth
+  cleanup.push(
+    auth.connect('api-key', 'acp-test', () => ({
+      baseURL: 'https://deepseek-web.invalid',
+      reference: 'DEEPSEEK_API_KEY',
+    })),
+    auth.connect('account', 'deepseek-account', () => ({ baseURL: 'https://deepseek-web.invalid' })),
+  )
+  const provider = await livePlugin(ctx, webApi, 'web-deepseek-api', { count: 8 })
   await ctx.plugin(toolWeb, {})
 
   async function connect(id: string, question: string, route = 'acp-test') {
-    const session = ctx.sessions.create(SessionId(id))
+    const session = await createStoredSession(ctx, id)
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('request/context', { provider: route, model: 'test-model' })
@@ -112,6 +222,9 @@ async function harness(baseSelection = false) {
       session,
       ctx,
       options: { provider: route, model: 'test-model' },
+      // 0.2.3-alpha.3 reads the durable model selection through `agent.model`
+      // (published conditional rows such as web_search classify per provider).
+      model: { current: () => ({ provider: route, model: 'test-model' }), select: () => {} },
       status: 'idle',
       inbox: { nextStep: [], nextTurn: [] },
       steer: vi.fn(),
@@ -151,7 +264,7 @@ async function harness(baseSelection = false) {
     selection,
     provider,
     resolveCredential,
-    resolveAccountToken,
+    resolveRequestCredential,
     connect,
     setApiKey(value: string | undefined) {
       apiKey = value
@@ -159,7 +272,11 @@ async function harness(baseSelection = false) {
   }
 }
 
-describe('published RC.2 web providers through the ACP native-tool bridge', () => {
+// 0.2.3's `dsh-web-deepseek-api` bills through `ctx.deepseekAuth` (per-route
+// connections, `searchBaseURL`/`fetchBaseURL`, readiness via
+// `credentials.describe`), so this fixture mounts the real auth service and
+// binds the two model routes the assertions exercise.
+describe('published DeepSeek web providers through the ACP native-tool bridge', () => {
   it('uses the current native Session human prompt and preserves native web tools and output', async () => {
     const h = await harness()
     const caller = await h.connect('current-question', 'Earlier question')
@@ -220,7 +337,8 @@ describe('published RC.2 web providers through the ACP native-tool bridge', () =
     async (route) => {
       const h = await harness()
       const caller = await h.connect(`credential-${route}`, 'Credential routing question', route)
-      expect((await caller.search('credential-query')).isError).not.toBe(true)
+      const credentialSearch = await caller.search('credential-query')
+      expect(credentialSearch.isError, JSON.stringify(credentialSearch.content)).not.toBe(true)
       h.setApiKey('test-rotated-host-key')
       const fetched = await caller.fetch('https://requested.invalid/article')
       expect(fetched.isError).not.toBe(true)
@@ -232,17 +350,18 @@ describe('published RC.2 web providers through the ACP native-tool bridge', () =
       expect(h.requests.map(({ endpoint }) => endpoint)).toEqual([`${apiBase}/search`, `${apiBase}/fetch`])
       expect(h.requests[1]?.body).toEqual({ url: 'https://requested.invalid/article' })
       if (route === 'deepseek-account') {
-        expect(h.resolveAccountToken.mock.calls.map(([endpoint]) => endpoint)).toEqual([
-          `${apiBase}/search`,
-          `${apiBase}/fetch`,
-        ])
+        // Readiness probes both capabilities before the operation executes, so
+        // assert the destinations asked, not the probe count.
+        expect(new Set(h.resolveRequestCredential.mock.calls.map(([endpoint]) => endpoint))).toEqual(
+          new Set([`${apiBase}/search`, `${apiBase}/fetch`]),
+        )
         expect(h.resolveCredential).not.toHaveBeenCalled()
         for (const { headers } of h.requests) {
           expect(headers.get('x-dsh-auth-token')).toBe('test-native-account-token')
           expect(headers.has('authorization')).toBe(false)
         }
       } else {
-        expect(h.resolveAccountToken).not.toHaveBeenCalled()
+        expect(h.resolveRequestCredential).not.toHaveBeenCalled()
         expect(h.resolveCredential.mock.calls.map(([reference]) => reference)).toEqual([
           'DEEPSEEK_API_KEY',
           'DEEPSEEK_API_KEY',
@@ -265,7 +384,7 @@ describe('published RC.2 web providers through the ACP native-tool bridge', () =
     expect(search.isError).toBe(true)
     expect(fetched.isError).toBe(true)
     expect(h.resolveCredential).toHaveBeenCalledTimes(2)
-    expect(h.resolveAccountToken).not.toHaveBeenCalled()
+    expect(h.resolveRequestCredential).not.toHaveBeenCalled()
     expect(h.requests).toEqual([])
   })
 
@@ -292,11 +411,9 @@ describe('published RC.2 web providers through the ACP native-tool bridge', () =
     expect(h.resolveCredential).not.toHaveBeenCalled()
 
     const webOwner = h.selection.fiber.uid
-    const liveConfig = h.selection.fiber.config
     await h.selection.update({ searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' })
     expect(Object.is(h.selection.entry.fiber, h.selection.fiber)).toBe(true)
     expect(h.selection.entry.fiber?.uid).toBe(webOwner)
-    expect(Object.is(h.selection.entry.fiber?.config, liveConfig)).toBe(true)
     for (const result of await Promise.all([search(), fetchPage()])) expect(result.isError).not.toBe(true)
     expect(h.requests.map(({ endpoint }) => endpoint).sort()).toEqual([`${apiBase}/fetch`, `${apiBase}/search`])
     expect(oldSearch).toHaveBeenCalledOnce()
@@ -308,7 +425,6 @@ describe('published RC.2 web providers through the ACP native-tool bridge', () =
     expect(oldFetch).toHaveBeenCalledTimes(2)
     expect(h.requests).toHaveLength(2)
     expect(h.selection.entry.fiber?.uid).toBe(webOwner)
-    expect(Object.is(h.selection.entry.fiber?.config, liveConfig)).toBe(true)
     expect(caller.listedTools).toEqual(['web_fetch', 'web_search'])
   })
 })

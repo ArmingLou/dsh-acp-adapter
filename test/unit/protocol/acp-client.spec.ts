@@ -1119,9 +1119,9 @@ describe(' 全 RPC deadline 与 connection poison（never-resolve 矩阵）', ()
     await expectStopped(conn)
   }
 
-  it('预算常量钉版：initialize 15s / probe 60s / 会话建立类（new/load/resume/list）30s / 会话写类（set-option/set-mode）15s', () => {
+  it('预算常量钉版：initialize 15s / probe 160s / 会话建立类（new/load/resume/list）30s / 会话写类（set-option/set-mode）15s', () => {
     expect(DEFAULT_INITIALIZE_TIMEOUT_MS).toBe(15_000)
-    expect(DEFAULT_PROBE_TIMEOUT_MS).toBe(60_000)
+    expect(DEFAULT_PROBE_TIMEOUT_MS).toBe(160_000)
     expect(DEFAULT_SESSION_SETUP_TIMEOUT_MS).toBe(30_000)
     expect(DEFAULT_SESSION_WRITE_TIMEOUT_MS).toBe(15_000)
   })

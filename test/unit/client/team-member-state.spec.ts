@@ -12,6 +12,7 @@ vi.mock('react', () => ({
   ],
   useEffect: () => {},
   useRef: (current: unknown) => ({ current }),
+  useId: () => ':test-r0:',
   useCallback: (fn: unknown) => fn,
   useMemo: (factory: () => unknown) => factory(),
   useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),

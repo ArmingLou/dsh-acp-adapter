@@ -948,7 +948,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         binding,
       )
     if (runtime.hasPendingHostCalls?.() || runtime.hasUncommittedHostFeedback?.())
-      throw new LlmError('Host tool results must settle before changing the ACP directory', 'ACP_RECOVERY_REQUIRED')
+      throw LlmError.fromFailure({ message: 'Host tool results must settle before changing the ACP directory', code: 'ACP_RECOVERY_REQUIRED' })
     // A Stop before RPC dispatch leaves a known, retryable handoff rather than
     // turning a completed native cwd change into an unknown remote outcome.
     await this.sidecar!.writeRecoveryState({
@@ -1075,7 +1075,7 @@ export class AcpProfileAdapter extends LlmAdapter {
   override async resolveModel(provider: string, model: string, _signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const generation = this.currentProbeGeneration()
     if (generation === undefined)
-      throw new LlmError(`ACP profile "${this.profileId}" is no longer configured`, 'ACP_UNKNOWN_PROFILE')
+      throw LlmError.fromFailure({ message: `ACP profile "${this.profileId}" is no longer configured`, code: 'ACP_UNKNOWN_PROFILE' })
     const models = await generation.probe.listModels(provider)
     const found = models.find((entry) => entry.id === model)
     const reasoning = reasoningInfoFromConfigOptions(
@@ -1126,7 +1126,7 @@ export class AcpProfileAdapter extends LlmAdapter {
   override async prepareCall(provider: string, model: string, signal?: AbortSignal) {
     const generation = this.generationOf(snapshotProfile(this.readConfig()))
     if (generation === undefined)
-      throw new LlmError(`ACP profile "${this.profileId}" is no longer configured`, 'ACP_UNKNOWN_PROFILE')
+      throw LlmError.fromFailure({ message: `ACP profile "${this.profileId}" is no longer configured`, code: 'ACP_UNKNOWN_PROFILE' })
     const resolved = await this.resolveModelForGeneration(provider, model, generation, signal)
     return {
       model: resolved,
@@ -1257,20 +1257,20 @@ export class AcpProfileAdapter extends LlmAdapter {
   /** Mode changes for dormant members are durable settings; they never create a session or send a prompt. */
   async setTeamMemberMode(sessionId: string, modeId: string): Promise<AgentSessionSnapshotView> {
     if (this.sidecar === undefined)
-      throw new LlmError('This member mode cannot be changed', 'ACP_SESSION_OPTIONS_READ_ONLY')
+      throw LlmError.fromFailure({ message: 'This member mode cannot be changed', code: 'ACP_SESSION_OPTIONS_READ_ONLY' })
     await this.serializeSessionControlWrite(sessionId, async () => {
       const current = await this.readAgentSessionSnapshotView(sessionId)
       const currentChoice = teamModeChoices(current).find((candidate) => candidate.id === modeId)
       if (!current.modeWritable || currentChoice === undefined)
-        throw new LlmError('This member mode cannot be changed', 'ACP_SESSION_OPTIONS_READ_ONLY')
+        throw LlmError.fromFailure({ message: 'This member mode cannot be changed', code: 'ACP_SESSION_OPTIONS_READ_ONLY' })
       if (this.handoffs.has(sessionId))
-        throw new LlmError('Member started running; retry after it settles', 'ACP_SESSION_OPTIONS_READ_ONLY')
+        throw LlmError.fromFailure({ message: 'Member started running; retry after it settles', code: 'ACP_SESSION_OPTIONS_READ_ONLY' })
       const binding = await this.sidecar!.readLatestBinding(sessionId as never)
       if (binding?.status !== 'ok' || binding.binding.provider !== `acp-${this.profileId}`)
-        throw new LlmError('The original ACP binding is unavailable', 'ACP_BINDING_UNAVAILABLE')
+        throw LlmError.fromFailure({ message: 'The original ACP binding is unavailable', code: 'ACP_BINDING_UNAVAILABLE' })
       const currentRuntime = this.runtimeForSession(sessionId)
       if (currentRuntime?.isBusy || (current.freshness === 'stale' && currentRuntime !== undefined))
-        throw new LlmError('Member started running; retry after it settles', 'ACP_SESSION_OPTIONS_READ_ONLY')
+        throw LlmError.fromFailure({ message: 'Member started running; retry after it settles', code: 'ACP_SESSION_OPTIONS_READ_ONLY' })
       const intent = { bindingKey: modeIntentBindingKey(binding.binding), modeId }
       // Save before contacting the Agent: a disconnected write remains visible and is retried before the next prompt.
       await this.sidecar!.writeModeIntent(sessionId as never, intent)
@@ -1278,7 +1278,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         if (current.freshness === 'live' && currentRuntime && !currentRuntime.isBusy) {
           await this.restoreCancelledRuntimeForControl(sessionId, currentRuntime)
           if (this.runtimeForSession(sessionId) !== currentRuntime || Boolean(currentRuntime.isBusy))
-            throw new LlmError('Member started running; retry after it settles', 'ACP_SESSION_OPTIONS_READ_ONLY')
+            throw LlmError.fromFailure({ message: 'Member started running; retry after it settles', code: 'ACP_SESSION_OPTIONS_READ_ONLY' })
           await this.applyMemberMode(sessionId, currentRuntime)
         }
       } finally {
@@ -1300,16 +1300,13 @@ export class AcpProfileAdapter extends LlmAdapter {
       (choice) => choice.id === intent.modeId,
     )
     if (choice === undefined)
-      throw new LlmError(
-        'The saved member mode is no longer supported; choose another mode before continuing',
-        'ACP_CONFIG_UNSUPPORTED',
-      )
+      throw LlmError.fromFailure({ message: 'The saved member mode is no longer supported; choose another mode before continuing', code: 'ACP_CONFIG_UNSUPPORTED' }, )
     if (!choice.current) {
       if (choice.write.kind === 'mode') {
-        if (!runtime.setMode) throw new LlmError('Agent mode control is unavailable', 'ACP_CONFIG_UNSUPPORTED')
+        if (!runtime.setMode) throw LlmError.fromFailure({ message: 'Agent mode control is unavailable', code: 'ACP_CONFIG_UNSUPPORTED' })
         await runtime.setMode(choice.write.id)
       } else {
-        if (!runtime.setConfigOption) throw new LlmError('Agent mode control is unavailable', 'ACP_CONFIG_UNSUPPORTED')
+        if (!runtime.setConfigOption) throw LlmError.fromFailure({ message: 'Agent mode control is unavailable', code: 'ACP_CONFIG_UNSUPPORTED' })
         await runtime.setConfigOption(choice.write.id, choice.write.value)
       }
       if (
@@ -1317,7 +1314,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           (choice) => choice.id === intent.modeId && choice.current,
         )
       )
-        throw new LlmError('Agent did not confirm the saved member mode', 'ACP_CONFIG_SYNC_FAILED')
+        throw LlmError.fromFailure({ message: 'Agent did not confirm the saved member mode', code: 'ACP_CONFIG_SYNC_FAILED' })
     }
     await this.persistRuntimeSnapshot(sessionId, runtime)
     this.rememberConfirmedUserMode(
@@ -1336,13 +1333,13 @@ export class AcpProfileAdapter extends LlmAdapter {
   private async readAgentSessionSnapshot(sessionId: string): Promise<AgentSessionSnapshotView> {
     const runtime = this.runtimeForSession(sessionId)
     if (runtime !== undefined) return this.liveAgentSessionSnapshot(sessionId, runtime)
-    if (this.sidecar === undefined) throw new LlmError('ACP sidecar is unavailable', 'ACP_BINDING_UNAVAILABLE')
+    if (this.sidecar === undefined) throw LlmError.fromFailure({ message: 'ACP sidecar is unavailable', code: 'ACP_BINDING_UNAVAILABLE' })
     const lookup = await this.sidecar.readLatestBinding(sessionId as never)
     if (lookup?.status !== 'ok')
-      throw new LlmError('No established ACP Agent session is available', 'ACP_SESSION_UNAVAILABLE')
+      throw LlmError.fromFailure({ message: 'No established ACP Agent session is available', code: 'ACP_SESSION_UNAVAILABLE' })
     const snapshot = await this.sidecar.readOptionSnapshot(sessionId as never)
     if (snapshot === undefined)
-      throw new LlmError('No last-known Agent session controls are available', 'ACP_SESSION_OPTIONS_UNAVAILABLE')
+      throw LlmError.fromFailure({ message: 'No last-known Agent session controls are available', code: 'ACP_SESSION_OPTIONS_UNAVAILABLE' })
     const configOptions = snapshot.options.map((option) =>
       typeof option.value === 'boolean'
         ? {
@@ -1396,41 +1393,35 @@ export class AcpProfileAdapter extends LlmAdapter {
     return await this.serializeSessionControlWrite(sessionId, async () => {
       const runtime = this.runtimeForSession(sessionId)
       if (runtime === undefined || runtime.isBusy === true || this.handoffs.has(sessionId))
-        throw new LlmError('Agent session is not live or is currently running', 'ACP_SESSION_OPTIONS_READ_ONLY')
+        throw LlmError.fromFailure({ message: 'Agent session is not live or is currently running', code: 'ACP_SESSION_OPTIONS_READ_ONLY' })
       await this.restoreCancelledRuntimeForControl(sessionId, runtime)
       if (this.runtimeForSession(sessionId) !== runtime || Boolean(runtime.isBusy))
-        throw new LlmError(
-          'Agent session changed or started running; retry after it settles',
-          'ACP_SESSION_OPTIONS_READ_ONLY',
-        )
+        throw LlmError.fromFailure({ message: 'Agent session changed or started running; retry after it settles', code: 'ACP_SESSION_OPTIONS_READ_ONLY' }, )
       const selectionBeforeWrite = this.modeSelectionForRequest(runtime, request)
       const selectionBindingBefore =
         selectionBeforeWrite === undefined ? undefined : await this.readBindingForUserMode(sessionId)
       if (selectionBeforeWrite !== undefined && selectionBindingBefore === undefined)
-        throw new LlmError('The ACP session binding is unavailable for this mode change', 'ACP_BINDING_UNAVAILABLE')
+        throw LlmError.fromFailure({ message: 'The ACP session binding is unavailable for this mode change', code: 'ACP_BINDING_UNAVAILABLE' })
       if (request.kind === 'mode') {
         if (runtime.setMode === undefined)
-          throw new LlmError('This Agent does not expose mode controls', 'ACP_CONFIG_UNSUPPORTED')
+          throw LlmError.fromFailure({ message: 'This Agent does not expose mode controls', code: 'ACP_CONFIG_UNSUPPORTED' })
         if (runtime.modes === undefined || !runtime.modes.availableModes.some((mode) => mode.id === request.id))
-          throw new LlmError(`Agent mode "${request.id}" is not available`, 'ACP_CONFIG_UNSUPPORTED')
+          throw LlmError.fromFailure({ message: `Agent mode "${request.id}" is not available`, code: 'ACP_CONFIG_UNSUPPORTED' })
         await runtime.setMode(request.id)
       } else {
         const option = runtime.configOptions?.find((candidate) => candidate.id === request.id)
         if (option === undefined || isAcpModelOrReasoningOption(option)) {
-          throw new LlmError(
-            'Model and reasoning controls are managed by the DSH model picker',
-            'ACP_CONFIG_UNSUPPORTED',
-          )
+          throw LlmError.fromFailure({ message: 'Model and reasoning controls are managed by the DSH model picker', code: 'ACP_CONFIG_UNSUPPORTED' }, )
         }
         if (
           option.type === 'select' &&
           (typeof request.value !== 'string' || !this.selectValues(option).has(request.value))
         )
-          throw new LlmError(`Agent option "${request.id}" does not allow that value`, 'ACP_CONFIG_UNSUPPORTED')
+          throw LlmError.fromFailure({ message: `Agent option "${request.id}" does not allow that value`, code: 'ACP_CONFIG_UNSUPPORTED' })
         if (option.type === 'boolean' && typeof request.value !== 'boolean')
-          throw new LlmError(`Agent option "${request.id}" expects a boolean`, 'ACP_CONFIG_UNSUPPORTED')
+          throw LlmError.fromFailure({ message: `Agent option "${request.id}" expects a boolean`, code: 'ACP_CONFIG_UNSUPPORTED' })
         if (runtime.setConfigOption === undefined)
-          throw new LlmError('This Agent does not expose session controls', 'ACP_CONFIG_UNSUPPORTED')
+          throw LlmError.fromFailure({ message: 'This Agent does not expose session controls', code: 'ACP_CONFIG_UNSUPPORTED' })
         await runtime.setConfigOption(request.id, request.value)
       }
       if (
@@ -1448,13 +1439,13 @@ export class AcpProfileAdapter extends LlmAdapter {
       await this.persistRuntimeSnapshot(sessionId, runtime)
       if (selectionBeforeWrite !== undefined) {
         if (!this.confirmedModeSelection(runtime, selectionBeforeWrite))
-          throw new LlmError('Agent did not confirm the selected mode', 'ACP_CONFIG_SYNC_FAILED')
+          throw LlmError.fromFailure({ message: 'Agent did not confirm the selected mode', code: 'ACP_CONFIG_SYNC_FAILED' })
         const bindingAfter = await this.readBindingForUserMode(sessionId)
         if (
           bindingAfter === undefined ||
           modeIntentBindingKey(bindingAfter) !== modeIntentBindingKey(selectionBindingBefore!)
         )
-          throw new LlmError('The ACP session binding changed while saving its mode', 'ACP_BINDING_UNAVAILABLE')
+          throw LlmError.fromFailure({ message: 'The ACP session binding changed while saving its mode', code: 'ACP_BINDING_UNAVAILABLE' })
         this.rememberConfirmedUserMode(sessionId, runtime, selectionBeforeWrite, bindingAfter)
       }
       return this.liveAgentSessionSnapshot(sessionId, runtime)
@@ -1574,10 +1565,7 @@ export class AcpProfileAdapter extends LlmAdapter {
   private async restoreCancelledRuntimeForControl(sessionId: string, runtime: AcpProfileRuntime): Promise<void> {
     if (runtime.cancelledSessionRefreshPending !== true) return
     if (runtime.restore === undefined || this.sidecar === undefined)
-      throw new LlmError(
-        'The cancelled ACP session cannot be restored for this control change',
-        'ACP_BINDING_UNAVAILABLE',
-      )
+      throw LlmError.fromFailure({ message: 'The cancelled ACP session cannot be restored for this control change', code: 'ACP_BINDING_UNAVAILABLE' }, )
     const lookup = await this.sidecar.readLatestBinding(sessionId as never)
     const profile = this.readConfig()
     if (
@@ -1588,24 +1576,15 @@ export class AcpProfileAdapter extends LlmAdapter {
       profile === undefined ||
       !acpLaunchFingerprintsCompatible(lookup.binding.launchFingerprint, await this.launchFingerprint(profile))
     )
-      throw new LlmError(
-        'The original ACP session binding is unavailable for this control change',
-        'ACP_BINDING_UNAVAILABLE',
-      )
+      throw LlmError.fromFailure({ message: 'The original ACP session binding is unavailable for this control change', code: 'ACP_BINDING_UNAVAILABLE' }, )
     const binding = lookup.binding
     const recovery = this.recoveryStateFallback(sessionId) ?? (await this.sidecar.readRecoveryState(sessionId as never))
     if (recovery !== undefined && recovery.kind !== 'healthy')
-      throw new LlmError(
-        'The ACP session must be recovered before its controls can be changed',
-        'ACP_RECOVERY_REQUIRED',
-      )
+      throw LlmError.fromFailure({ message: 'The ACP session must be recovered before its controls can be changed', code: 'ACP_RECOVERY_REQUIRED' }, )
     const session = this.sessionOf(sessionId)
     const expectedOwner = session?.identity ?? session
     if (expectedOwner !== undefined && this.runtimeOwners.get(runtime) !== expectedOwner)
-      throw new LlmError(
-        'The ACP session owner changed before its controls could be restored',
-        'ACP_BINDING_UNAVAILABLE',
-      )
+      throw LlmError.fromFailure({ message: 'The ACP session owner changed before its controls could be restored', code: 'ACP_BINDING_UNAVAILABLE' }, )
     await runtime.restore({ agentSessionId: binding.agentSessionId })
     const latest = await this.sidecar.readLatestBinding(sessionId as never)
     const latestRecovery =
@@ -1621,7 +1600,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       latest.binding.generation !== binding.generation ||
       latest.binding.bindingEpoch !== binding.bindingEpoch
     )
-      throw new LlmError('The ACP session changed while restoring its controls', 'ACP_SESSION_OPTIONS_READ_ONLY')
+      throw LlmError.fromFailure({ message: 'The ACP session changed while restoring its controls', code: 'ACP_SESSION_OPTIONS_READ_ONLY' })
   }
 
   private async serializeSessionControlWrite<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
@@ -1819,10 +1798,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     if (!('configOptions' in runtime)) return
     const snapshot = runtime.configOptions
     if (snapshot === undefined)
-      throw new LlmError(
-        'ACP session did not advertise configuration options required by the selected model',
-        'ACP_CONFIG_UNSUPPORTED',
-      )
+      throw LlmError.fromFailure({ message: 'ACP session did not advertise configuration options required by the selected model', code: 'ACP_CONFIG_UNSUPPORTED' }, )
     const modelOption = this.findSelectOption(snapshot, 'model')
     // ACP option lists describe values that may be selected now. They do not
     // necessarily repeat a legacy value that an older, resumed session is
@@ -1833,7 +1809,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       modelOption === undefined ||
       (modelOption.currentValue !== options.model && !this.selectValues(modelOption).has(options.model))
     ) {
-      throw new LlmError(`ACP session does not allow model "${options.model}"`, 'ACP_CONFIG_UNSUPPORTED')
+      throw LlmError.fromFailure({ message: `ACP session does not allow model "${options.model}"`, code: 'ACP_CONFIG_UNSUPPORTED' })
     }
     const previousModel = modelOption.currentValue
     const modelChanged = previousModel !== options.model
@@ -1842,18 +1818,14 @@ export class AcpProfileAdapter extends LlmAdapter {
       value: string,
     ): Promise<void> => {
       if (runtime.setConfigOption === undefined)
-        throw new LlmError('ACP runtime cannot change its model configuration', 'ACP_CONFIG_UNSUPPORTED')
+        throw LlmError.fromFailure({ message: 'ACP runtime cannot change its model configuration', code: 'ACP_CONFIG_UNSUPPORTED' })
       try {
         await runtime.setConfigOption(option.id, value, options.signal)
       } catch (error) {
-        throw new LlmError(
-          `ACP configuration could not be applied: ${error instanceof Error ? error.message : String(error)}`,
-          'ACP_CONFIG_SYNC_FAILED',
-          { cause: error },
-        )
+        throw LlmError.fromFailure({ message: `ACP configuration could not be applied: ${error instanceof Error ? error.message : String(error)}`, code: 'ACP_CONFIG_SYNC_FAILED' }, { cause: error }, )
       }
       if (runtime.configOptions?.find((entry) => entry.id === option.id)?.currentValue !== value) {
-        throw new LlmError(`ACP agent did not confirm configuration "${option.id}"`, 'ACP_CONFIG_SYNC_FAILED')
+        throw LlmError.fromFailure({ message: `ACP agent did not confirm configuration "${option.id}"`, code: 'ACP_CONFIG_SYNC_FAILED' })
       }
     }
     // `acp-default` is the adapter-owned "no override" entry the picker offers
@@ -1870,7 +1842,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     // the confirmed response snapshot rather than the pre-change object.
     const confirmedSnapshot = runtime.configOptions
     if (confirmedSnapshot === undefined)
-      throw new LlmError('ACP agent did not return a configuration snapshot', 'ACP_CONFIG_SYNC_FAILED')
+      throw LlmError.fromFailure({ message: 'ACP agent did not return a configuration snapshot', code: 'ACP_CONFIG_SYNC_FAILED' })
     const reasoningOption = this.findSelectOption(confirmedSnapshot, 'reasoning')
     try {
       const requestedReasoning = String(requestedEffort)
@@ -1883,10 +1855,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         ) &&
           !this.selectValues(reasoningOption).has(requestedReasoning))
       ) {
-        throw new LlmError(
-          `ACP session does not allow reasoning effort "${requestedReasoning}"`,
-          'ACP_CONFIG_UNSUPPORTED',
-        )
+        throw LlmError.fromFailure({ message: `ACP session does not allow reasoning effort "${requestedReasoning}"`, code: 'ACP_CONFIG_UNSUPPORTED' }, )
       }
       if (
         !reasoningRequestIsCurrent(
@@ -1908,17 +1877,9 @@ export class AcpProfileAdapter extends LlmAdapter {
           throw new Error('previous model is no longer selectable')
         await applyOption(rollbackOption, previousModel)
       } catch (rollbackError) {
-        throw new LlmError(
-          `ACP configuration failed and the previous model could not be restored; inspect the Agent session (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`,
-          'ACP_CONFIG_SYNC_FAILED',
-          { cause: error },
-        )
+        throw LlmError.fromFailure({ message: `ACP configuration failed and the previous model could not be restored; inspect the Agent session (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`, code: 'ACP_CONFIG_SYNC_FAILED' }, { cause: error }, )
       }
-      throw new LlmError(
-        `ACP reasoning configuration is unavailable for the selected model; the previous model was restored (${error instanceof Error ? error.message : String(error)})`,
-        error instanceof LlmError ? error.code : 'ACP_CONFIG_SYNC_FAILED',
-        { cause: error },
-      )
+      throw LlmError.fromFailure({ message: `ACP reasoning configuration is unavailable for the selected model; the previous model was restored (${error instanceof Error ? error.message : String(error)})`, code: error instanceof LlmError ? error.code : 'ACP_CONFIG_SYNC_FAILED' }, { cause: error }, )
     }
   }
 
@@ -1929,7 +1890,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     const self = this
     return (async function* (): AsyncGenerator<StreamChunk> {
       if (options.purpose !== undefined)
-        throw new LlmError('ACP does not execute auxiliary title or compaction requests', 'ACP_AUXILIARY_CALL')
+        throw LlmError.fromFailure({ message: 'ACP does not execute auxiliary title or compaction requests', code: 'ACP_AUXILIARY_CALL' })
       const key = String(options.sessionId ?? '')
       if (key.length > 0) {
         const session = self.sessionOf(key)
@@ -1953,23 +1914,16 @@ export class AcpProfileAdapter extends LlmAdapter {
       }
       const sharedFallback = self.hostRoot === undefined ? undefined : getSharedRecoveryFallback(self.hostRoot, key)
       if (sharedFallback !== undefined && sharedFallback.kind !== 'healthy')
-        throw new LlmError(
-          sharedFallback.detail ?? 'ACP session requires recovery before another prompt',
-          'ACP_RECOVERY_REQUIRED',
-        )
+        throw LlmError.fromFailure({ message: sharedFallback.detail ?? 'ACP session requires recovery before another prompt', code: 'ACP_RECOVERY_REQUIRED' }, )
       if (self.hostRoot !== undefined) {
         try {
           assertHostExecutionQuiescent(self.hostRoot, key)
         } catch (error) {
-          throw new LlmError(
-            'ACP Host tool execution is still active; recovery must wait for it to settle',
-            'ACP_RECOVERY_REQUIRED',
-            { cause: error },
-          )
+          throw LlmError.fromFailure({ message: 'ACP Host tool execution is still active; recovery must wait for it to settle', code: 'ACP_RECOVERY_REQUIRED' }, { cause: error }, )
         }
       }
       if (self.inMemoryRecoveryRequired.has(key))
-        throw new LlmError('ACP steering outcome requires explicit recovery before continuing', 'ACP_RECOVERY_REQUIRED')
+        throw LlmError.fromFailure({ message: 'ACP steering outcome requires explicit recovery before continuing', code: 'ACP_RECOVERY_REQUIRED' })
       const carry: StreamChunk[] = []
       let owner = self.handoffs.get(key)
       const retire = async (candidate: HandoffOwner, collectRemainder = false): Promise<void> => {
@@ -1985,7 +1939,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         owner = undefined
       }
       if (owner !== undefined) {
-        if (!owner.stream.suspended) throw new LlmError('ACP stream is already active', 'ACP_PROMPT_ALREADY_ACTIVE')
+        if (!owner.stream.suspended) throw LlmError.fromFailure({ message: 'ACP stream is already active', code: 'ACP_PROMPT_ALREADY_ACTIVE' })
         const sameToolDirectory =
           self.mcpKey === undefined || self.mcpKey(key, owner.options.tools) === self.mcpKey(key, options.tools)
         const compatible =
@@ -2020,7 +1974,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             }
             await retire(owner).catch(() => undefined)
           }
-          throw new LlmError(error instanceof Error ? error.message : String(error), 'ACP_STEERING_FAILED', {
+          throw LlmError.fromFailure({ message: error instanceof Error ? error.message : String(error), code: 'ACP_STEERING_FAILED' }, {
             cause: error,
           })
         }
@@ -2118,16 +2072,13 @@ export class AcpProfileAdapter extends LlmAdapter {
     const self = this
     return (async function* (): AsyncGenerator<StreamChunk> {
       if (options.purpose !== undefined) {
-        throw new LlmError('ACP does not execute auxiliary title or compaction requests', 'ACP_AUXILIARY_CALL')
+        throw LlmError.fromFailure({ message: 'ACP does not execute auxiliary title or compaction requests', code: 'ACP_AUXILIARY_CALL' })
       }
       const sessionKey = String(options.sessionId ?? '')
-      if (sessionKey.length === 0) throw new LlmError('ACP requires a DSH session id', 'ACP_SESSION_UNAVAILABLE')
+      if (sessionKey.length === 0) throw LlmError.fromFailure({ message: 'ACP requires a DSH session id', code: 'ACP_SESSION_UNAVAILABLE' })
       await self.waitForSessionControlWrite(sessionKey, options.signal)
       if (self.sidecar === undefined)
-        throw new LlmError(
-          'ACP sidecar is unavailable; the Agent binding cannot be made durable',
-          'ACP_BINDING_UNAVAILABLE',
-        )
+        throw LlmError.fromFailure({ message: 'ACP sidecar is unavailable; the Agent binding cannot be made durable', code: 'ACP_BINDING_UNAVAILABLE' }, )
       const durableSidecar = self.sidecar
       const session = self.sessionOf(sessionKey)
       let admissionProof: CurrentStepProof | undefined
@@ -2137,7 +2088,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           admissionProof = proof
         })
       } catch (error: unknown) {
-        if (error instanceof AcpAdmissionError) throw new LlmError(error.message, error.code)
+        if (error instanceof AcpAdmissionError) throw LlmError.fromFailure({ message: error.message, code: error.code })
         throw error
       }
       const captureRemoteCancellationHook = (proof: CurrentStepProof | undefined) =>
@@ -2151,8 +2102,8 @@ export class AcpProfileAdapter extends LlmAdapter {
       self.admittedToolSchemaOwners.set(sessionKey, session?.identity ?? session ?? self)
       const profile = generation?.config
       if (profile === undefined || generation === undefined)
-        throw new LlmError(`ACP profile "${self.profileId}" is no longer configured`, 'ACP_UNKNOWN_PROFILE')
-      if (!self.subprocess.ok) throw new LlmError(self.subprocess.message, 'ACP_SPAWN_FAILURE')
+        throw LlmError.fromFailure({ message: `ACP profile "${self.profileId}" is no longer configured`, code: 'ACP_UNKNOWN_PROFILE' })
+      if (!self.subprocess.ok) throw LlmError.fromFailure({ message: self.subprocess.message, code: 'ACP_SPAWN_FAILURE' })
       const runtimeKey = `${sessionKey}:${generation.id}`
       const priorGeneration = [...self.runtimes.keys()].find((key) => key.startsWith(`${sessionKey}:`))
       if (priorGeneration !== undefined && priorGeneration !== runtimeKey) {
@@ -2166,10 +2117,7 @@ export class AcpProfileAdapter extends LlmAdapter {
               'The ACP profile changed while this DSH session was active; restore the original profile or explicitly rebind blank',
           })
         }
-        throw new LlmError(
-          'ACP profile changed; recover or start a new DSH session before continuing',
-          'ACP_PROFILE_CHANGED',
-        )
+        throw LlmError.fromFailure({ message: 'ACP profile changed; recover or start a new DSH session before continuing', code: 'ACP_PROFILE_CHANGED' }, )
       }
       const runtimeCwd = self.canonicalCwd(session?.workingDirectory)
       let runtime = self.runtimes.get(runtimeKey) ?? self.createRuntime(sessionKey, profile, runtimeCwd)
@@ -2259,7 +2207,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           }
         } catch (error: unknown) {
           await self.releaseRuntime(runtimeKey, runtime)
-          if (error instanceof AcpPromptContentError) throw new LlmError(error.message, 'ACP_INPUT_NOT_SUPPORTED')
+          if (error instanceof AcpPromptContentError) throw LlmError.fromFailure({ message: error.message, code: 'ACP_INPUT_NOT_SUPPORTED' })
           throw error
         }
         const prompt = validatedPrompt
@@ -2306,10 +2254,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           !forceBlank &&
           !deferredDirectoryHandoff
         ) {
-          throw new LlmError(
-            persistedRecovery.detail ?? 'ACP session requires recovery before another prompt',
-            'ACP_RECOVERY_REQUIRED',
-          )
+          throw LlmError.fromFailure({ message: persistedRecovery.detail ?? 'ACP session requires recovery before another prompt', code: 'ACP_RECOVERY_REQUIRED' }, )
         }
         if (runtime.pendingAgentTurnFailure !== undefined && binding === undefined) {
           await self.blockRecovery(
@@ -2457,7 +2402,7 @@ export class AcpProfileAdapter extends LlmAdapter {
               // marker so a later user request can retry session/load without
               // creating a recovery gate or dispatching this prompt.
               retainCancelledRuntimeForRefreshRetry = true
-              throw new LlmError(error.message, error.code, { cause: error })
+              throw LlmError.fromFailure({ message: error.message, code: error.code }, { cause: error })
             }
             if (options.signal?.aborted === true && cancelledRefreshPending) {
               retainCancelledRuntimeForRefreshRetry = true
@@ -2577,11 +2522,7 @@ export class AcpProfileAdapter extends LlmAdapter {
                       })
                     } catch (cleanupError) {
                       await self.releaseRuntime(runtimeKey, runtime)
-                      throw new LlmError(
-                        'The undispatched fork intent could not be cleared; retry recovery before continuing.',
-                        'ACP_FORK_INTENT_FAILED',
-                        { cause: cleanupError },
-                      )
+                      throw LlmError.fromFailure({ message: 'The undispatched fork intent could not be cleared; retry recovery before continuing.', code: 'ACP_FORK_INTENT_FAILED' }, { cause: cleanupError }, )
                     }
                   }
                   if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_UNSUPPORTED') {
@@ -2593,11 +2534,7 @@ export class AcpProfileAdapter extends LlmAdapter {
                     forkReason = 'parent-binding-mismatch'
                   } else if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_INTENT_FAILED') {
                     await self.releaseRuntime(runtimeKey, runtime)
-                    throw new LlmError(
-                      'ACP fork intent could not be persisted; no remote fork was sent',
-                      'ACP_FORK_INTENT_FAILED',
-                      { cause: error },
-                    )
+                    throw LlmError.fromFailure({ message: 'ACP fork intent could not be persisted; no remote fork was sent', code: 'ACP_FORK_INTENT_FAILED' }, { cause: error }, )
                   } else {
                     await self.releaseRuntime(runtimeKey, runtime)
                     const detail = `ACP session/fork outcome is unknown: ${error instanceof Error ? error.message : String(error)}`
@@ -2616,10 +2553,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           if (!forceBlank && !forked && session?.header?.isSeeded === true && session.inheritedEventCount !== 0) {
             await self.releaseRuntime(runtimeKey, runtime)
             const delegated = session.header.origin === 'subagent'
-            throw new LlmError(
-              `This ACP fork cannot preserve the selected conversation history (${forkReason ?? 'candidate-not-available'}). Start a separate session with fresh context.`,
-              delegated ? 'ACP_DELEGATED_FORK_UNAVAILABLE' : 'ACP_FORK_UNAVAILABLE',
-            )
+            throw LlmError.fromFailure({ message: `This ACP fork cannot preserve the selected conversation history (${forkReason ?? 'candidate-not-available'}). Start a separate session with fresh context.`, code: delegated ? 'ACP_DELEGATED_FORK_UNAVAILABLE' : 'ACP_FORK_UNAVAILABLE' }, )
           }
           // Runtime startup has no prompt side effect; do it before the WAL so a
           // missing executable/login/session creation does not poison recovery.
@@ -2642,7 +2576,7 @@ export class AcpProfileAdapter extends LlmAdapter {
               agentSessionId:
                 runtime.acpSessionId ??
                 (() => {
-                  throw new LlmError('ACP runtime did not return a session id', 'ACP_SESSION_UNAVAILABLE')
+                  throw LlmError.fromFailure({ message: 'ACP runtime did not return a session id', code: 'ACP_SESSION_UNAVAILABLE' })
                 })(),
               profileId: self.profileId,
               canonicalCwd,
@@ -2708,10 +2642,7 @@ export class AcpProfileAdapter extends LlmAdapter {
               self.nextGenerations.delete(sessionKey)
             } catch (error: unknown) {
               await self.releaseRuntime(runtimeKey, runtime)
-              throw new LlmError(
-                `ACP binding could not be persisted; no prompt was sent (${error instanceof Error ? error.message : String(error)})`,
-                'ACP_BINDING_PERSIST_FAILED',
-              )
+              throw LlmError.fromFailure({ message: `ACP binding could not be persisted; no prompt was sent (${error instanceof Error ? error.message : String(error)})`, code: 'ACP_BINDING_PERSIST_FAILED' }, )
             }
           }
         }
@@ -2747,20 +2678,13 @@ export class AcpProfileAdapter extends LlmAdapter {
             // live controls available and send no prompt under a different mode.
             retainHealthyRuntimeAfterNotDispatched = true
             if (!(await self.restoreConfirmedUserMode(sessionKey, runtime, bindingForModeRestore!)))
-              throw new LlmError(
-                'The Agent no longer supports the selected mode. Choose a supported mode to continue; no prompt was sent.',
-                'ACP_CONFIG_UNSUPPORTED',
-              )
+              throw LlmError.fromFailure({ message: 'The Agent no longer supports the selected mode. Choose a supported mode to continue; no prompt was sent.', code: 'ACP_CONFIG_UNSUPPORTED' }, )
           }
           await self.persistRuntimeSnapshot(sessionKey, runtime)
         } catch (error: unknown) {
           if (!restoreSavedMode) await self.releaseRuntime(runtimeKey, runtime)
           if (error instanceof LlmError) throw error
-          throw new LlmError(
-            `ACP session configuration could not be applied: ${error instanceof Error ? error.message : String(error)}`,
-            'ACP_CONFIG_SYNC_FAILED',
-            { cause: error },
-          )
+          throw LlmError.fromFailure({ message: `ACP session configuration could not be applied: ${error instanceof Error ? error.message : String(error)}`, code: 'ACP_CONFIG_SYNC_FAILED' }, { cause: error }, )
         }
         const bindingSettlementTarget = await self.readBindingSettlementTarget(sessionKey)
         try {
@@ -2790,10 +2714,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             /* original durable ledger error remains the primary cause */
           }
           await self.releaseRuntime(runtimeKey, runtime)
-          throw new LlmError(
-            'ACP dispatch is blocked by a durable recovery guard; review the session before continuing',
-            'ACP_RECOVERY_REQUIRED',
-          )
+          throw LlmError.fromFailure({ message: 'ACP dispatch is blocked by a durable recovery guard; review the session before continuing', code: 'ACP_RECOVERY_REQUIRED' }, )
         }
         let localSettlementTask: ((sink: AcpLocalSettlementSink) => Promise<void>) | undefined
         let committedBindingAfterSettle: AcpBindingData | undefined
@@ -3613,7 +3534,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             }
             if (changedWorkingDirectory !== undefined && options.signal?.aborted !== true) {
               if (session === undefined || committedBinding === undefined)
-                throw new LlmError('ACP directory handoff has no durable binding', 'ACP_BINDING_UNAVAILABLE')
+                throw LlmError.fromFailure({ message: 'ACP directory handoff has no durable binding', code: 'ACP_BINDING_UNAVAILABLE' })
               continuationBinding = await self.forkWorkingDirectory(
                 sessionKey,
                 session,
@@ -3931,18 +3852,10 @@ export class AcpProfileAdapter extends LlmAdapter {
             retainHealthyRuntimeAfterNotDispatched = true
             failure =
               localSettlementFailure === undefined
-                ? new LlmError(
-                    'The ACP Agent completed, but the response could not be projected into the DSH turn.',
-                    'ACP_RESPONSE_PROJECTION_FAILED',
-                    { cause: error },
-                  )
-                : new LlmError(
-                    localSettlementFailure instanceof Error
+                ? LlmError.fromFailure({ message: 'The ACP Agent completed, but the response could not be projected into the DSH turn.', code: 'ACP_RESPONSE_PROJECTION_FAILED' }, { cause: error }, )
+                : LlmError.fromFailure({ message: localSettlementFailure instanceof Error
                       ? localSettlementFailure.message
-                      : 'ACP results are not saved yet; local storage will retry automatically.',
-                    'ACP_LOCAL_SETTLEMENT_FAILED',
-                    { cause: localSettlementFailure },
-                  )
+                      : 'ACP results are not saved yet; local storage will retry automatically.', code: 'ACP_LOCAL_SETTLEMENT_FAILED' }, { cause: localSettlementFailure }, )
           } finally {
             done = true
             wake?.()
@@ -3982,13 +3895,9 @@ export class AcpProfileAdapter extends LlmAdapter {
                 settleRunningActivities(options.signal?.aborted === true ? 'cancelled' : 'unfinished')
                 await activityWriteTail
                 retainHealthyRuntimeAfterNotDispatched = true
-                failure = new LlmError(
-                  settlementError instanceof Error
+                failure = LlmError.fromFailure({ message: settlementError instanceof Error
                     ? settlementError.message
-                    : 'ACP results are not saved yet; local storage will retry automatically.',
-                  'ACP_LOCAL_SETTLEMENT_FAILED',
-                  { cause: settlementError },
-                )
+                    : 'ACP results are not saved yet; local storage will retry automatically.', code: 'ACP_LOCAL_SETTLEMENT_FAILED' }, { cause: settlementError }, )
                 done = true
                 wake?.()
                 wake = undefined
@@ -3998,20 +3907,12 @@ export class AcpProfileAdapter extends LlmAdapter {
             try {
               await settleKnownRemoteTerminal()
               retainHealthyRuntimeAfterNotDispatched = true
-              failure = new LlmError(
-                'The ACP Agent completed, but its response could not be recovered to finish the turn.',
-                'ACP_HOST_FEEDBACK_COMMIT_FAILED',
-                { cause: error },
-              )
+              failure = LlmError.fromFailure({ message: 'The ACP Agent completed, but its response could not be recovered to finish the turn.', code: 'ACP_HOST_FEEDBACK_COMMIT_FAILED' }, { cause: error }, )
             } catch (settlementError) {
               retainHealthyRuntimeAfterNotDispatched = true
-              failure = new LlmError(
-                settlementError instanceof Error
+              failure = LlmError.fromFailure({ message: settlementError instanceof Error
                   ? settlementError.message
-                  : 'ACP results are not saved yet; local storage will retry automatically.',
-                'ACP_LOCAL_SETTLEMENT_FAILED',
-                { cause: settlementError },
-              )
+                  : 'ACP results are not saved yet; local storage will retry automatically.', code: 'ACP_LOCAL_SETTLEMENT_FAILED' }, { cause: settlementError }, )
             }
             done = true
             wake?.()
@@ -4032,20 +3933,12 @@ export class AcpProfileAdapter extends LlmAdapter {
             try {
               await settleKnownRemoteTerminal()
               retainHealthyRuntimeAfterNotDispatched = true
-              failure = new LlmError(
-                'The ACP Agent ended its response before the DSH Host tool was dispatched',
-                'ACP_HOST_TOOL_NOT_DISPATCHED',
-                { cause: error },
-              )
+              failure = LlmError.fromFailure({ message: 'The ACP Agent ended its response before the DSH Host tool was dispatched', code: 'ACP_HOST_TOOL_NOT_DISPATCHED' }, { cause: error }, )
             } catch (settlementError) {
               retainHealthyRuntimeAfterNotDispatched = true
-              failure = new LlmError(
-                settlementError instanceof Error
+              failure = LlmError.fromFailure({ message: settlementError instanceof Error
                   ? settlementError.message
-                  : 'ACP results are not saved yet; local storage will retry automatically.',
-                'ACP_LOCAL_SETTLEMENT_FAILED',
-                { cause: settlementError },
-              )
+                  : 'ACP results are not saved yet; local storage will retry automatically.', code: 'ACP_LOCAL_SETTLEMENT_FAILED' }, { cause: settlementError }, )
             }
             done = true
             wake?.()
@@ -4086,11 +3979,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           failure =
             settlementFailure === undefined
               ? error
-              : new LlmError(
-                  recoveryState.detail!,
-                  reconciliationRequired ? 'ACP_RECONCILIATION_REQUIRED' : 'ACP_RECOVERY_REQUIRED',
-                  { cause: error },
-                )
+              : LlmError.fromFailure({ message: recoveryState.detail!, code: reconciliationRequired ? 'ACP_RECONCILIATION_REQUIRED' : 'ACP_RECOVERY_REQUIRED' }, { cause: error }, )
           done = true
           wake?.()
           wake = undefined
@@ -4110,7 +3999,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             // Preserve the ACP taxonomy at that host boundary instead of letting
             // a classified AcpClientError degrade to UNKNOWN in the turn UI.
             if (failure instanceof AcpClientError) {
-              throw new LlmError(failure.message, failure.code, { cause: failure })
+              throw LlmError.fromFailure({ message: failure.message, code: failure.code }, { cause: failure })
             }
             throw failure
           }
@@ -4142,7 +4031,7 @@ export class AcpProfileAdapter extends LlmAdapter {
 
   private canonicalCwd(cwd: string | undefined): string {
     if (cwd === undefined || cwd.length === 0)
-      throw new LlmError('ACP requires the DSH session working directory', 'ACP_SESSION_CWD_UNAVAILABLE')
+      throw LlmError.fromFailure({ message: 'ACP requires the DSH session working directory', code: 'ACP_SESSION_CWD_UNAVAILABLE' })
     try {
       return fs.realpathSync.native(cwd)
     } catch {
@@ -4173,12 +4062,9 @@ export class AcpProfileAdapter extends LlmAdapter {
       await this.sidecar.writeRecoveryState(recovery)
     } catch (error: unknown) {
       this.rememberRecoveryFallback(recovery)
-      throw new LlmError(
-        `ACP recovery state could not be persisted: ${error instanceof Error ? error.message : String(error)}`,
-        'ACP_RECOVERY_STATE_UNAVAILABLE',
-      )
+      throw LlmError.fromFailure({ message: `ACP recovery state could not be persisted: ${error instanceof Error ? error.message : String(error)}`, code: 'ACP_RECOVERY_STATE_UNAVAILABLE' }, )
     }
-    throw new LlmError(state.detail ?? 'ACP session requires recovery before another prompt', errorCode)
+    throw LlmError.fromFailure({ message: state.detail ?? 'ACP session requires recovery before another prompt', code: errorCode })
   }
 
   private async refreshBindingHead(
@@ -4293,10 +4179,7 @@ export class AcpProfileAdapter extends LlmAdapter {
   async rebindBlank(sessionId: string): Promise<void> {
     this.assertNoQuarantinedHostCalls(sessionId, true)
     if (this.sidecar === undefined)
-      throw new LlmError(
-        'ACP sidecar is unavailable; the blank rebind cannot be made durable',
-        'ACP_BINDING_UNAVAILABLE',
-      )
+      throw LlmError.fromFailure({ message: 'ACP sidecar is unavailable; the blank rebind cannot be made durable', code: 'ACP_BINDING_UNAVAILABLE' }, )
     const binding = await this.sidecar.readLatestBinding(sessionId as never)
     const nextGeneration = binding?.status === 'ok' ? binding.binding.generation + 1 : 1
     this.nextGenerations.set(sessionId, nextGeneration)
@@ -4324,7 +4207,7 @@ export class AcpProfileAdapter extends LlmAdapter {
         detail: 'Blank rebind did not complete durably; the previous ACP outcome still requires recovery.',
         updatedAt: Date.now(),
       })
-      throw new LlmError('ACP blank rebind could not be completed durably', 'ACP_RECOVERY_STATE_UNAVAILABLE', {
+      throw LlmError.fromFailure({ message: 'ACP blank rebind could not be completed durably', code: 'ACP_RECOVERY_STATE_UNAVAILABLE' }, {
         cause: error,
       })
     }
@@ -4340,27 +4223,21 @@ export class AcpProfileAdapter extends LlmAdapter {
   async retryOriginal(sessionId: string): Promise<void> {
     this.assertNoQuarantinedHostCalls(sessionId, true)
     if (this.sidecar === undefined)
-      throw new LlmError(
-        'ACP sidecar is unavailable; the original binding cannot be restored',
-        'ACP_BINDING_UNAVAILABLE',
-      )
+      throw LlmError.fromFailure({ message: 'ACP sidecar is unavailable; the original binding cannot be restored', code: 'ACP_BINDING_UNAVAILABLE' }, )
     const bindingResult = await this.sidecar.readLatestBinding(sessionId as never)
     if (bindingResult?.status !== 'ok')
-      throw new LlmError('The original ACP binding is unavailable', 'ACP_BINDING_UNAVAILABLE')
+      throw LlmError.fromFailure({ message: 'The original ACP binding is unavailable', code: 'ACP_BINDING_UNAVAILABLE' })
     const binding = bindingResult.binding
     const profile = snapshotProfile(this.readConfig())
     const session = this.sessionOf(sessionId)
     if (profile === undefined || session === undefined)
-      throw new LlmError('The original ACP profile or DSH session is unavailable', 'ACP_RECONCILIATION_REQUIRED')
+      throw LlmError.fromFailure({ message: 'The original ACP profile or DSH session is unavailable', code: 'ACP_RECONCILIATION_REQUIRED' })
     const cwd = this.canonicalCwd(session.workingDirectory)
     const fingerprint = await this.launchFingerprint(profile)
     if (binding.canonicalCwd !== cwd || !acpLaunchFingerprintsCompatible(binding.launchFingerprint, fingerprint)) {
-      throw new LlmError(
-        'The original ACP profile and working directory must be restored before retry',
-        'ACP_RECONCILIATION_REQUIRED',
-      )
+      throw LlmError.fromFailure({ message: 'The original ACP profile and working directory must be restored before retry', code: 'ACP_RECONCILIATION_REQUIRED' }, )
     }
-    if (!this.subprocess.ok) throw new LlmError(this.subprocess.message, 'ACP_SPAWN_FAILURE')
+    if (!this.subprocess.ok) throw LlmError.fromFailure({ message: this.subprocess.message, code: 'ACP_SPAWN_FAILURE' })
     // Retry only replaces runtimes owned by this DSH session. Other DSH
     // sessions must keep their live Agent processes untouched.
     await this.closeSessionRuntime(sessionId)
@@ -4417,7 +4294,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       } catch {
         this.rememberRecoveryFallback(recoveryFailure)
       }
-      throw new LlmError(detail, missing ? 'ACP_SESSION_NOT_FOUND' : 'ACP_RETRY_FAILED')
+      throw LlmError.fromFailure({ message: detail, code: missing ? 'ACP_SESSION_NOT_FOUND' : 'ACP_RETRY_FAILED' })
     }
   }
 
@@ -4576,11 +4453,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     try {
       assertHostExecutionQuiescent(this.hostRoot, sessionId, recoveryAction)
     } catch (error) {
-      throw new LlmError(
-        'ACP Host tool execution is still active; wait for it to settle before recovery',
-        'ACP_RECOVERY_REQUIRED',
-        { cause: error },
-      )
+      throw LlmError.fromFailure({ message: 'ACP Host tool execution is still active; wait for it to settle before recovery', code: 'ACP_RECOVERY_REQUIRED' }, { cause: error }, )
     }
   }
 
@@ -4662,7 +4535,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     cwd: string,
     terminalOutcomes: HostTerminalOutcomes,
   ): ConstructorParameters<typeof AcpSessionRuntime>[0] {
-    if (!this.subprocess.ok) throw new LlmError(this.subprocess.message, 'ACP_SPAWN_FAILURE')
+    if (!this.subprocess.ok) throw LlmError.fromFailure({ message: this.subprocess.message, code: 'ACP_SPAWN_FAILURE' })
     const processSeam = this.subprocess.seam
     const runtime = effectiveRuntimeOf(this.profileId, profile)
     // ACP client-capability operations are external side effects too.  Keep

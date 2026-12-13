@@ -3,7 +3,7 @@
 
 import { resolveTerminalJobs } from './terminal-jobs.ts'
 import { resolveQwenTaskJobs } from './qwen-task-jobs.ts'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createDshToolBridge, createDshToolBridgeKey } from '../tools/bridge.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -29,7 +29,7 @@ import type { AcpSidecar } from '../../persistence/sidecar.ts'
 import type { AcpNativeUserQuestionService } from '../../domain/policy/elicitation.ts'
 import type { AcpNativeQuestionBinding } from './profile-adapter.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { acpExecutionProjection, acpSessionView, readSessionFacts } from './session-facts.ts'
+import { acpExecutionProjection, acpSessionView, readTurnOpen } from './session-facts.ts'
 import type { DispatchLedgerStore } from '../../runtime/session/dispatch-ledger.ts'
 import { resolveSubprocessSeam } from './subprocess.ts'
 import { AcpRemoteService } from '../../remote/service.ts'
@@ -244,7 +244,10 @@ export function installInstalledProfileRegistry(
   options: InstalledProfileRegistryOptions = {},
 ): InstalledProfileRegistry {
   const toolBridgeKey = createDshToolBridgeKey()
-  const disposeExecutionProjection = ctx.sessionProjections.register(acpExecutionProjection)
+  // 0.2.2 registration is awaitable; retain the registration's handle and
+  // release it in the same ordered teardown position as before.
+  const executionProjection = ctx.sessionProjections.register(acpExecutionProjection)
+  const disposeExecutionProjection = () => executionProjection.then((handle) => handle.dispose())
   let disposed = false
   const log = createAcpLogger(ctx.logger)
   const sidecar = installAcpSidecar(ctx)
@@ -714,11 +717,8 @@ export function installInstalledProfileRegistry(
                       const result = await project(observation, {
                         ...context,
                         flushParent: async () =>
-                          await flushClosedParent(
-                            store,
-                            context.parentDshSessionId,
-                            parent,
-                            () => readSessionFacts(ctx, parent).turnOpen,
+                          await flushClosedParent(store, context.parentDshSessionId, parent, () =>
+                            readTurnOpen(ctx, parent),
                           ),
                       })
                       return result?.childSessionId
@@ -739,7 +739,7 @@ export function installInstalledProfileRegistry(
               ),
             (sessionId, schemas) => toolBridgeKey(ctx, sessionId, schemas),
             controlsChanged,
-            ctx.root,
+            ctx[Context.root],
             (sessionId) => resolveQwenTaskJobs(ctx, sessionId),
           )
           profileAdapters.set(id, routeAdapter)

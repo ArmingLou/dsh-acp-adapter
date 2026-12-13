@@ -33,12 +33,23 @@ function install(
 ): { listener: RequestListener; reads: ReturnType<typeof vi.fn> } {
   let listener: RequestListener | undefined
   const reads = vi.fn(() => selection)
+  const projections = {
+    snapshot: (session: { facts: unknown }, keys: readonly string[]) => ({
+      values: Object.fromEntries(
+        keys.map((key) => [
+          key,
+          key === 'acpExecution' ? session.facts : key === 'modelSelection' ? reads() : undefined,
+        ]),
+      ),
+    }),
+    stateOf: (session: { facts: unknown }, key: string) => (key === 'acpExecution' ? session.facts : reads()),
+  }
   const context = {
     inject: (_keys: readonly string[], callback: (ctx: unknown) => void) =>
       callback({
-        sessionProjections: {
-          stateOf: (session: { facts: unknown }, key: string) => (key === 'acpExecution' ? session.facts : reads()),
-        },
+        // 0.2.3 readers ask the injected context for the registry by name.
+        get: (name: string) => (name === 'sessionProjections' ? projections : undefined),
+        sessionProjections: projections,
         on: (_event: string, handler: RequestListener) => {
           listener = handler
           return () => undefined

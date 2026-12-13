@@ -39,9 +39,9 @@ import {
 } from './ui/AcpExternalSubagentComposer.ts'
 import type { SessionAccessSource } from './ui/session-action-access.ts'
 import { AcpTeamManagement } from './ui/AcpTeamManagement.ts'
+import { followNativeTeamUi } from './ui/native-team-ui-lifecycle.ts'
 import { AcpTeamApprovals } from './ui/AcpTeamApprovals.ts'
 import type { AcpTeamApprovalActions } from './ui/AcpTeamApprovals.ts'
-import { followNativeTeamUi } from './ui/native-team-ui-lifecycle.ts'
 import { resolveCrossBackendLocation } from './data/cross-backend-controller.ts'
 import { AcpPanelController } from './data/controller.ts'
 import { ManagedAcpRouteCatalog } from './data/managed-routes.ts'
@@ -325,8 +325,10 @@ async function registerUi(ctx: ClientContext): Promise<void> {
                     status: actions.status,
                     openMember: actions.openMember,
                     sessionAccessSource,
-                    async interruptMember(lead: SessionId, member: SessionId) {
-                      const result = await teamCtx.remote.subagents.interruptByParent(member, lead, 'continuable')
+                    async interruptMember(_lead: SessionId, member: SessionId) {
+                      // 0.2.2 replaced the parent-scoped endpoint with the
+                      // user-scoped one; ownership is validated by the host.
+                      const result = await teamCtx.remote.subagents.interruptByUser(member)
                       if (!result.ok) throw new Error(result.error.message)
                     },
                   }),
@@ -460,7 +462,7 @@ async function registerUi(ctx: ClientContext): Promise<void> {
           ownsRoute: managedRoutes.owns,
           feedback,
           getDefaultProvider: async () => {
-            const result = await ctx.remote.session.modelCatalog()
+            const result = await ctx.remote.models.catalog()
             return result.ok ? result.value.default.provider : undefined
           },
           watchDefaultProvider: (changed) => {

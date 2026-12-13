@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 
 export type AcpLocalSettlementStatus = 'saving-results' | 'storage-error'
 
@@ -65,7 +65,7 @@ function ownerRegistry(): OwnerRegistry {
 
 function canonicalRoot(root: object): object {
   const context = root as Partial<Context>
-  return context.root ?? root
+  return context[Context.root] ?? root
 }
 
 function sessionState(root: object, sessionId: string, create: boolean): SessionSettlement | undefined {

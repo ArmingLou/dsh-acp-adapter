@@ -1,8 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-experimental-agent-team'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type { AcpRemoteServiceDeps } from '../../remote/service.ts'
 import { createMemberModels, type MemberModelDependencies } from './member-models.ts'
+import { legacyTeams } from './legacy-team.ts'
+import { readModelSelection } from '../composition/projection-read.ts'
 
 /** Read member facts from native Team ownership and each member’s own session. */
 export function createTeamManagement(
@@ -13,13 +14,13 @@ export function createTeamManagement(
 ): NonNullable<AcpRemoteServiceDeps['teamManagement']> {
   const models = modelDependencies === undefined ? undefined : createMemberModels(ctx, modelDependencies)
   const resolve = (id: string) => {
-    const teams = ctx.get('agentTeams')
+    const teams = legacyTeams(ctx)
     const agent = ctx.get('agents', false)?.get(id as never)
     if (teams === undefined || agent === undefined || teams.tryMembership(agent)?.role !== 'lead')
       throw new Error('ACP_TEAM_LEAD_UNAVAILABLE')
-    const selection = ctx.get('sessionProjections')?.stateOf(agent.session, 'modelSelection')
+    const selection = readModelSelection(ctx, agent.session)
     const provider =
-      selection?.pending?.provider ?? agent.session.requestHeader()?.config.provider ?? agent.options.provider
+      selection?.next?.provider ?? agent.session.requestHeader()?.config.provider ?? agent.options.provider
     if (provider === undefined || !owns(provider)) throw new Error('ACP_TEAM_LEAD_REQUIRED')
     return { teams, agent, provider }
   }
@@ -57,12 +58,12 @@ export function createTeamManagement(
           .listMembers(agent)
           .filter((row) => row.role === 'teammate')
           .map(async (row) => {
-            const child = ctx.get('agents', false)?.get(row.id)
-            const session = child?.session ?? ctx.get('sessions')?.get(row.id)
+            const child = ctx.get('agents', false)?.get(row.id as never)
+            const session = child?.session ?? ctx.get('sessions')?.get(row.id as never)
             const selection =
-              session === undefined ? undefined : ctx.get('sessionProjections')?.stateOf(session, 'modelSelection')
+              session === undefined ? undefined : readModelSelection(ctx, session)
             const provider =
-              selection?.pending?.provider ??
+              selection?.next?.provider ??
               session?.requestHeader()?.config.provider ??
               child?.options.provider ??
               (await readBindingProvider(row.id))

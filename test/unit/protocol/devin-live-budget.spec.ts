@@ -1,8 +1,10 @@
 import { expect, it, vi } from 'vitest'
 import { Context as CordisContext } from '@deepseek-ai/cordis'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { executeSingleToolCall } from '../../support/tool-batch.ts'
+import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 import {
   createDevinLiveToolBudget,
   devinLiveWaitCondition,
@@ -137,8 +139,9 @@ it('admits at most sixteen concurrent dispatch attempts before denying the rest'
 
 it('uses the Host ToolRuntime guard to deny prohibited Lead messages before the tool body', async () => {
   const ctx = new CordisContext()
+  await ctx.plugin(SessionProjectionRegistry)
   const systemPromptFiber = await ctx.plugin(SystemPrompt, {})
-  const runtimeFiber = await ctx.plugin(ToolRuntime)
+  const runtimeFiber = await installNativeToolRuntime(ctx)
   let bodyCalls = 0
   ctx.tools.register(
     defineTool({
@@ -164,9 +167,9 @@ it('uses the Host ToolRuntime guard to deny prohibited Lead messages before the 
     return violation === undefined ? undefined : 'LIVE_TOOL_BUDGET'
   })
   try {
-    const result = await ctx.tools.execute({
+    const result = await executeSingleToolCall(ctx.tools, {
       signal: new AbortController().signal,
-      callId: ToolCallId('prohibited-lead-message'),
+      callId: 'prohibited-lead-message',
       name: 'send_message',
       arguments: { target: 'lead', message: 'marker' },
       agent: { id: 'lead-0', options: { provider: 'acp-devin' } } as never,
@@ -184,8 +187,9 @@ it('uses the Host ToolRuntime guard to deny prohibited Lead messages before the 
 
 it('caps real concurrent Host tool bodies at sixteen admissions', async () => {
   const ctx = new CordisContext()
+  await ctx.plugin(SessionProjectionRegistry)
   const systemPromptFiber = await ctx.plugin(SystemPrompt, {})
-  const runtimeFiber = await ctx.plugin(ToolRuntime)
+  const runtimeFiber = await installNativeToolRuntime(ctx)
   let bodyCalls = 0
   ctx.tools.register(
     defineTool({
@@ -213,9 +217,9 @@ it('caps real concurrent Host tool bodies at sixteen admissions', async () => {
   try {
     const results = await Promise.all(
       Array.from({ length: MAX_DEVIN_LIVE_DISPATCH_ATTEMPTS + 4 }, (_, index) =>
-        ctx.tools.execute({
+        executeSingleToolCall(ctx.tools, {
           signal: new AbortController().signal,
-          callId: ToolCallId(`probe-${index}`),
+          callId: `probe-${index}`,
           name: 'probe',
           arguments: {},
           agent: { id: 'lead-0', options: { provider: 'acp-devin' } } as never,

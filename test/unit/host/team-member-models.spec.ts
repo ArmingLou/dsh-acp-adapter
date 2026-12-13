@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ReasoningEffortId, type LlmCallConfig } from '@deepseek-ai/dsh-llm'
-import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import type { AcpBindingData, AcpSidecar } from '../../../src/persistence/sidecar.ts'
 import { modeIntentBindingKey } from '../../../src/persistence/sidecar.ts'
 import { createMemberModels } from '../../../src/host/teams/member-models.ts'
@@ -50,6 +48,7 @@ async function harness(options: HarnessOptions = {}) {
     status: options.status ?? 'idle',
     session: memberSession,
     ctx: agentCtx,
+    model: { select: vi.fn() },
   } as unknown as Agent
   let live = options.initialList === true ? agent : undefined
   const agents = {
@@ -109,48 +108,29 @@ async function harness(options: HarnessOptions = {}) {
 describe('createMemberModels()', () => {
   it('hydrates the native helper from a valid binding and resolves the selected model defaults', async () => {
     const current = binding()
-    const { agentCtx, llm, sidecar } = await harness({
+    const { agent, sidecar } = await harness({
       binding: { status: 'ok', binding: current },
       saved: { bindingKey: modeIntentBindingKey(current), model: 'model-next' },
     })
 
-    const assembled = await agentCtx.waterfall(
-      'system-prompt/assemble',
-      { sections: [], contexts: [], tools: [], variables: {} },
-      {},
-      async (): Promise<PromptAssembly> => ({ sections: [], contexts: [], tools: [], variables: { preserved: 'yes' } }),
+    // 0.2.3 no longer routes member model intent through a prompt assembly or
+    // agent/request waterfall listener; hydration records the durable selection
+    // on the Agent itself.
+    await vi.waitFor(() =>
+      expect(agent.model.select).toHaveBeenCalledWith({ provider: 'acp-demo', model: 'model-next' }),
     )
-    expect(assembled.variables).toMatchObject({ preserved: 'yes', provider: 'acp-demo', model: 'model-next' })
-    expect(llm.resolveCallConfig).toHaveBeenCalledWith({ provider: 'acp-demo', model: 'model-next' })
     expect(sidecar.writeMemberModelSelection).not.toHaveBeenCalled()
-
-    const routed = await agentCtx.waterfall(
-      'agent/request',
-      { agent: {} as Agent, turn: 1, step: 0, signal: new AbortController().signal },
-      async (): Promise<LlmCallConfig> => ({
-        provider: 'acp-demo',
-        model: 'model-default',
-        reasoningEffort: ReasoningEffortId('high'),
-        temperature: 0.2,
-      }),
-    )
-    expect(routed).toEqual({ provider: 'acp-demo', model: 'model-next', reasoningEffort: 'medium', temperature: 0.2 })
   })
 
   it('ignores a selection whose binding is unavailable or belongs to another provider', async () => {
     const old = binding('acp-demo')
-    const { agentCtx, llm } = await harness({
+    const { agent, llm } = await harness({
       binding: { status: 'ok', binding: binding('acp-other') },
       saved: { bindingKey: modeIntentBindingKey(old), model: 'model-next' },
     })
 
-    const assembled = await agentCtx.waterfall(
-      'system-prompt/assemble',
-      { sections: [], contexts: [], tools: [], variables: {} },
-      {},
-      async (): Promise<PromptAssembly> => ({ sections: [], contexts: [], tools: [], variables: { preserved: 'yes' } }),
-    )
-    expect(assembled.variables).toEqual({ preserved: 'yes' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(agent.model.select).not.toHaveBeenCalled()
     expect(llm.resolveCallConfig).not.toHaveBeenCalled()
   })
 
@@ -173,14 +153,9 @@ describe('createMemberModels()', () => {
   })
 
   it('does not install model selection for a non-teammate created agent', async () => {
-    const { agentCtx, llm } = await harness({ role: 'lead' })
-    const assembled = await agentCtx.waterfall(
-      'system-prompt/assemble',
-      { sections: [], contexts: [], tools: [], variables: {} },
-      {},
-      async (): Promise<PromptAssembly> => ({ sections: [], contexts: [], tools: [], variables: { preserved: 'yes' } }),
-    )
-    expect(assembled.variables).toEqual({ preserved: 'yes' })
+    const { agent, llm } = await harness({ role: 'lead' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(agent.model.select).not.toHaveBeenCalled()
     expect(llm.resolveCallConfig).not.toHaveBeenCalled()
   })
 
@@ -188,11 +163,13 @@ describe('createMemberModels()', () => {
     'projects only current request facts while the ACP binding stays %s',
     async (state) => {
       const { ctx, agent, teams, sidecar } = await harness()
+      const projection = {
+        lastUsed: { provider: 'acp-demo', model: 'model-used' },
+        pending: { provider: 'acp-demo', model: 'model-pending' },
+      }
       ctx.provide('sessionProjections', {
-        stateOf: () => ({
-          lastUsed: { provider: 'acp-demo', model: 'model-used' },
-          pending: { provider: 'acp-demo', model: 'model-pending' },
-        }),
+        snapshot: () => ({ values: { modelSelection: projection } }),
+        stateOf: () => projection,
       } as never)
       if (state === 'outdated') sidecar.readLatestBinding.mockResolvedValue({ status: 'outdated' })
       if (state === 'rebound') {
@@ -219,15 +196,17 @@ describe('createMemberModels()', () => {
     const ctx = new Context()
     contexts.push(ctx)
     const leadSession = session()
+    let statusReads = 0
     const member = {
       id: 'member-1',
       role: 'teammate',
-      status: 'inactive',
       name: 'Member',
       options: { provider: 'acp-demo' },
       session: session(),
       ctx: new Context(),
     }
+    // Two reads establish writability; the third is the final busy recheck.
+    Object.defineProperty(member, 'status', { get: () => (++statusReads > 2 ? 'running' : 'inactive') })
     const lead = { id: 'lead-1', options: { provider: 'acp-demo' }, session: leadSession, ctx: new Context() }
     contexts.push(member.ctx, lead.ctx)
     const agents = {
@@ -248,13 +227,8 @@ describe('createMemberModels()', () => {
     ctx.provide('agents', agents)
     ctx.provide('agentTeams', teams)
     ctx.provide('llm', llm)
-    let bindingReads = 0
     const sidecar = {
-      readLatestBinding: vi.fn(async () => {
-        bindingReads++
-        if (bindingReads >= 2) member.status = 'running'
-        return { status: 'ok' as const, binding: binding() }
-      }),
+      readLatestBinding: vi.fn(async () => ({ status: 'ok' as const, binding: binding() })),
       readMemberModelSelection: vi.fn(async () => undefined),
       writeMemberModelSelection: vi.fn(async () => undefined),
     }

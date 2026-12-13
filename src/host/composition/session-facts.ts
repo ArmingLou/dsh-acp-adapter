@@ -6,6 +6,7 @@ import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tool-todo'
+import { RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import {
   applySessionFact,
@@ -15,12 +16,7 @@ import {
   type SessionLike,
 } from '../../domain/session/session-facts.ts'
 import { currentModelContextSnapshots } from '../../domain/session/model-context-snapshots.ts'
-
-declare module '@deepseek-ai/dsh-session-projection' {
-  interface SessionProjectionStateMap {
-    acpExecution: SessionFacts
-  }
-}
+import { readHostProjection, readProjection } from './projection-read.ts'
 
 const externalRecordView: AcpExecutionView = { externalSubagent: true }
 const ordinarySessionView: AcpExecutionView = { externalSubagent: false }
@@ -35,12 +31,34 @@ export const acpExecutionProjection = {
     viewSchema: z.object({ externalSubagent: z.boolean() }),
     view: (state) => (state.externalSubagent ? externalRecordView : ordinarySessionView),
   },
-} satisfies ProjectionDefinition<'acpExecution'>
+} satisfies ProjectionDefinition<'acpExecution', SessionFacts>
 
 export function readSessionFacts(ctx: Context, session: Session): SessionFacts {
-  const state = ctx.sessionProjections.stateOf(session, 'acpExecution')
+  const state = readHostProjection<SessionFacts>(ctx, session, 'acpExecution')
   if (state === undefined) throw new Error('ACP execution projection is unavailable')
   return state
+}
+
+/**
+ * Read whether a turn is still open, tolerating a disposed projection registry.
+ *
+ * A parent flush accepted before composition teardown can outlive the
+ * projection registration: the host may dispose the registry first, while the
+ * Session log is still the durable source. Folding the two turn lifecycle
+ * events gives the same answer as the projection's `turnOpen` (a turn is open
+ * from `turn/start` until the next `turn/end`).
+ */
+export function readTurnOpen(ctx: Context, session: Session): boolean {
+  try {
+    return readSessionFacts(ctx, session).turnOpen
+  } catch {
+    const events = session.snapshotEvents()
+    for (let index = events.length - 1; index >= 0; index--) {
+      if (events[index]!.type === 'turn/start') return true
+      if (events[index]!.type === 'turn/end') return false
+    }
+    return false
+  }
 }
 
 /** Accessors always read the host's current cut, including after a policy append. */
@@ -83,14 +101,39 @@ export function acpSessionView(ctx: Context, session: Session | undefined): Sess
     currentModelContextSnapshots: () => {
       const agent = ctx.get('agents', false)?.get(session.id)
       const tools = ctx.get('tools', false)
+      // 0.2.3-alpha.3 reads the selected root's entries through `getAll()` and
+      // throws `ToolRegistryUnavailableError` when the composition has no root
+      // registry (headless profiles, teardown, or a host that loads tools later).
+      // This is a snapshot probe, not a dispatch: `false` only drops the replayed
+      // Skill catalog, it never fails the caller.
+      //
+      // A native root lists the direct entries, so `skill` is the entry point. A
+      // program transport (PTC) deliberately lists only its `run_code` entry while
+      // still reaching every included registration from a program, so the absence
+      // of `skill` there does not prove the host withdrew it.
       const skillEntryPointAvailable =
-        agent !== undefined && tools?.schemas(agent).some((schema) => schema.name === 'skill') === true
+        agent !== undefined &&
+        (() => {
+          try {
+            return tools?.getAll(agent).some((entry) => entry.name === 'skill' || entry.name === RUN_CODE_NAME) === true
+          } catch {
+            return false
+          }
+        })()
       return currentModelContextSnapshots(session.deriveMessages(), skillEntryPointAvailable)
     },
     get permissions() {
-      const state = ctx.sessionProjections.stateOf(session, 'permissions')
+      // 0.2.2 replaced the `permissions` knob projection with the effective
+      // preset name; resolve that preset back to its sandbox/approval bundle.
+      const state = readProjection(ctx, session, 'permissions')
       if (state === undefined) throw new Error('DSH permission projection is unavailable')
-      return state
+      try {
+        const spec = ctx.get('permissionPresets', false)?.resolve(state.currentValue)
+        return { sandbox: spec?.sandbox ?? null, approval: spec?.approval ?? null }
+      } catch {
+        // `custom` and an uncomposed Auto have no fixed bundle.
+        return { sandbox: null, approval: null }
+      }
     },
     append: (type, data) => session.append(type as keyof SessionEventMap, data as never),
     watchTurnEnd: (listener) =>
@@ -132,7 +175,7 @@ export function acpSessionView(ctx: Context, session: Session | undefined): Sess
     },
     publishPlan: (todos) => {
       // tool-todo is optional. Its projection owns current plan state and the native dock.
-      if (ctx.sessionProjections.stateOf(session, 'todos') === undefined) return
+      if (readProjection(ctx, session, 'todos') === undefined) return
       session.append('todo/write', { todos: [...todos] })
     },
   }

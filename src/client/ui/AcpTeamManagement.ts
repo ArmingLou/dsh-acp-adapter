@@ -1,6 +1,6 @@
-import { createElement as h, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createElement as h, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import type { ComponentPropsWithRef, ReactNode } from 'react'
+import type { ComponentPropsWithRef, CSSProperties, ReactNode } from 'react'
 import {
   Button,
   StateDot,
@@ -8,15 +8,14 @@ import {
   IconRefreshOutlineMedium,
   IconUsersOutlineMedium,
   MenuSurface,
-  useAnchoredPosition,
   useDismissOnOutsidePointer,
   focusWithoutRing,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { GlobalStandardProps, HostObservable, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { RemoteStreamFactory } from '@deepseek-ai/dsh-api-gateway/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { TeamMemberPhase, TeamProjection } from '@deepseek-ai/dsh-experimental-agent-team/client'
+import type { TeamMemberPhase, TeamProjection } from './team-projection-types.ts'
 import type { AcpRemoteLike, AcpTeamMemberView, AcpAgentSessionSnapshotView } from '../data/acp-remote.ts'
 import type { OwnsAcpRoute } from '../coordinator/cross-backend-coordinator.ts'
 import { agentSessionStream } from '../data/agent-session-stream.ts'
@@ -62,11 +61,13 @@ export function AcpTeamManagement({
   t,
   ...actions
 }: PropsRuntime<'conversation.session.header.utilities'> & PropsLocale<'acpActivity'> & Actions): ReactNode {
-  const interruptAllowed = useRemoteAccess('subagents/interruptByParent')
+  const interruptAllowed = useRemoteAccess('subagents/interruptByUser')
   const interruptAccess = useRef(interruptAllowed)
   interruptAccess.current = interruptAllowed
   const child = useSession((state) => state.subagent?.address?.parentSessionId !== undefined)
-  const team = useProjection('agentTeam') as TeamProjection | undefined
+  // The legacy roster projection no longer exists on 0.2.2 hosts; an absent
+  // key leaves the roster in its `unavailable` state.
+  const team = useProjection('agentTeam' as never) as unknown as TeamProjection | undefined
   const sessionOpening = useSession((state) => state.openState === 'loading')
   const sessionsLoading = useSessions((state) => state.phase === 'pending')
   const roster = teamRoster(team, sessionOpening || sessionsLoading)
@@ -94,6 +95,7 @@ export function AcpTeamManagement({
       : []),
   ])
   const enabled = !child && snapshotIsAcp(useProjection('modelSelection'), actions.ownsRoute)
+  const anchorName = `--acp-team-${useId().replaceAll(':', '')}`
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
@@ -105,7 +107,6 @@ export function AcpTeamManagement({
     setMenuOpen(openMenuOwners.current.size > 0)
   }, [])
   useDismissOnOutsidePointer(rootRef, open && !menuOpen, setOpen, panelRef)
-  const position = useAnchoredPosition({ open, anchorRef: rootRef, panelRef, gap: 6, margin: 16 })
   const focusTrigger = useCallback((): void => {
     const trigger = rootRef.current?.querySelector<HTMLButtonElement>('button')
     if (trigger !== null && trigger !== undefined) focusWithoutRing(trigger)
@@ -261,7 +262,14 @@ export function AcpTeamManagement({
   const panelProps: ComponentPropsWithRef<typeof MenuSurface> & { 'data-acp-team-panel': '' } = {
     className: css.panel,
     ref: panelRef,
-    style: position ?? { visibility: 'hidden' },
+    style: {
+      // CSS Anchor Positioning follows the trigger through scroll and resize;
+      // 0.2.2 removed the JavaScript positioner.
+      positionAnchor: anchorName,
+      top: 'anchor(bottom)',
+      left: 'anchor(left)',
+      marginTop: 6,
+    } as CSSProperties,
     role: 'dialog',
     'aria-label': t('teamManage'),
     'data-acp-team-panel': '',
@@ -274,6 +282,7 @@ export function AcpTeamManagement({
       {
         variant: 'ghost',
         className: css.trigger,
+        style: { anchorName } as CSSProperties,
         'aria-label': `${t('teamManage')} · ${members.length}`,
         title: t('teamManage'),
         'aria-haspopup': 'dialog',

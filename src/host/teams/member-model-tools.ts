@@ -1,13 +1,13 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import type { TeamMemberView } from '@deepseek-ai/dsh-experimental-agent-team'
+import { legacyTeams, type LegacyTeamMemberView } from './legacy-team.ts'
 import type { PostToolDecision, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 
 type JsonValue = Extract<ToolExecutionResult, { isError: false }>['value']
 
 type ModelFact = { readonly currentModel: string }
 
-function publicMember({ id: _id, name, ...details }: TeamMemberView) {
+function publicMember({ id: _id, name, ...details }: LegacyTeamMemberView) {
   return { target: name, ...details }
 }
 
@@ -31,7 +31,7 @@ export function installTeamMemberModelFacts(
     )
       return decision
     try {
-      const teams = ctx.get('agentTeams', false)
+      const teams = legacyTeams(ctx)
       const caller = exec.agent
       const membership = teams?.tryMembership(caller)
       if (teams === undefined || membership === undefined) return decision
@@ -52,7 +52,7 @@ export function installTeamMemberModelFacts(
           return { ...publicMember(row), model: fact.currentModel }
         }),
       )
-      const currentTeams = ctx.get('agentTeams', false)
+      const currentTeams = legacyTeams(ctx)
       const current = currentTeams?.tryMembership(caller)
       if (
         !active ||

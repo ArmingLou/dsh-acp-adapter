@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { AcpRecoveryState } from '../../persistence/sidecar.ts'
 
 export interface HostExecutionOwner {
@@ -24,7 +24,7 @@ function registry(): RootRegistry {
 }
 
 function hostRoot(root: Context): object {
-  return root.root ?? root
+  return root[Context.root] ?? root
 }
 
 function recoveryFallbacks(): WeakMap<object, Map<string, AcpRecoveryState>> {

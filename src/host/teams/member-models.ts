@@ -1,10 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { installModelSelection, type Agent, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
+import { installModelSelection, type Agent } from '@deepseek-ai/dsh-agent'
 import type { AcpSidecar } from '../../persistence/sidecar.ts'
 import { modeIntentBindingKey } from '../../persistence/sidecar.ts'
 import type { AcpProfileAdapter } from '../composition/profile-adapter.ts'
 import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
 import { readMemberRequestModel } from './member-model-facts.ts'
+import { legacyTeams } from './legacy-team.ts'
 import { installTeamMemberModelFacts } from './member-model-tools.ts'
 
 export interface MemberModelDependencies {
@@ -27,7 +28,12 @@ export function createMemberModels(ctx: Context, { sidecar, adapterFor }: Member
   }
   const installed = new WeakSet<Agent>()
   const install = (agent: Agent): void => {
-    const membership = ctx.get('agentTeams')?.tryMembership(agent)
+    // 0.2.2 replaced the membership-based Team service with a task board, so
+    // `agentTeams.tryMembership` no longer exists. Calling it here threw
+    // "ctx.get(...)?.tryMembership is not a function" inside session creation
+    // and took the whole session/create RPC down. `legacyTeams` returns
+    // undefined on such hosts, which simply means "no roster, nothing to do".
+    const membership = legacyTeams(ctx)?.tryMembership(agent)
     const provider = agent.options.provider
     if (
       membership?.role !== 'teammate' ||
@@ -39,22 +45,18 @@ export function createMemberModels(ctx: Context, { sidecar, adapterFor }: Member
     installed.add(agent)
     ctx.effect(() =>
       agent.ctx.effect(() => {
-        const ref: ModelSelectionRef = { current: undefined, assembled: undefined }
-        // Load before the native helper captures its step selection, including
-        // after a rebind. Never retarget a step already assembling or running.
-        const hydrate = agent.ctx.on(
-          'system-prompt/assemble',
-          async (_assembly, _context, next) => {
-            const saved = await selectionFor(agent.id, provider)
-            ref.current =
-              saved === undefined ? undefined : await llm.resolveCallConfig({ provider, model: saved.model })
-            return await next()
-          },
-          { prepend: true },
-        )
-        const disposeSelection = installModelSelection(agent.ctx, ref)
+        // 0.2.2 removed the per-step ModelSelectionRef. Record the binding-scoped
+        // preference as a durable selection before the Agent's first step; a
+        // step already running keeps its captured route.
+        let disposed = false
+        void (async () => {
+          const saved = await selectionFor(agent.id, provider)
+          if (disposed || saved === undefined || agent.status === 'running') return
+          agent.model.select({ provider, model: saved.model })
+        })()
+        const disposeSelection = installModelSelection(agent.ctx)
         return () => {
-          hydrate()
+          disposed = true
           disposeSelection()
         }
       }),
