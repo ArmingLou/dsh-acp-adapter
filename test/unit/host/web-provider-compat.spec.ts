@@ -3,6 +3,7 @@ import { Context, Service, type Plugin } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -230,7 +231,7 @@ async function harness(baseSelection = false) {
       steer: vi.fn(),
       inject: vi.fn(),
     } as unknown as Agent
-    await ctx.agents.register(agent)
+    await registerTestAgent(ctx, agent)
     const assembly = await ctx.systemPrompt.assemble({ scope: agent })
     const lease = await createDshToolBridge(
       ctx,

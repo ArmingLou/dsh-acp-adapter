@@ -84,8 +84,8 @@ export const inject = [
   'uiWorkspace',
   'sidebarRight',
   'configForms',
-  'remote.settings',
-  'remote.session',
+  'remote:settings',
+  'remote:session',
 ] as const
 
 /** Normalize ACP presentation facts and compose the registered native UI. */
@@ -290,7 +290,7 @@ async function registerUi(ctx: ClientContext): Promise<void> {
   const coordinator = new CrossBackendCoordinator(ctx, managedRoutes.owns)
   // DSH publishes team identity through the shared Session projection. The ACP
   // Remote remains responsible for ACP-specific metadata and authorized writes.
-  ctx.inject(['remote.subagents', 'uiSession'], (teamCtx) => {
+  ctx.inject(['remote:subagents', 'uiSession'], (teamCtx) => {
     const actions = {
       status: teamCtx.uiSession.sessionStatus,
       isCurrent: (sessionId: SessionId) => isMainSession(sessions, sessionId),
@@ -487,7 +487,7 @@ async function registerUi(ctx: ClientContext): Promise<void> {
 /** Mount the generated namespace before starting the fiber that consumes it. */
 export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
   const disposeRemote = await ctx.remote.$mount(contribution)
-  const ui = ctx.inject([...inject, 'remote.dshAcp'], registerUi)
+  const ui = ctx.inject([...inject, 'remote:dshAcp'], registerUi)
   try {
     await ui
   } catch (error) {

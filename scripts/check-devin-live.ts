@@ -53,21 +53,6 @@ interface LegacyTeamMemberView {
 interface LegacyTeamRoster {
   listMembers(caller: { readonly id: string }): LegacyTeamMemberView[]
 }
-interface LegacyTeamQueuedMessage {
-  readonly id: string
-  readonly senderId: string
-  readonly targetId: string
-  readonly content: readonly { readonly type: string; readonly text: string }[]
-}
-declare module '@deepseek-ai/dsh-session' {
-  interface SessionEventMap {
-    /** Removed upstream in DSH 0.2.3-alpha.3 (experimental Team mailbox). */
-    'team/message/queued': { readonly message: LegacyTeamQueuedMessage }
-    /** Removed upstream in DSH 0.2.3-alpha.3 (experimental Team mailbox). */
-    'team/message/delivered': { readonly messageId: string; readonly targetId: string }
-  }
-}
-
 /** Read the removed roster, failing with the reason instead of a bare property read. */
 function legacyTeamRoster(context: { get(name: string, strict?: boolean): unknown }): LegacyTeamRoster {
   const service = context.get('agentTeams', false) as Partial<LegacyTeamRoster> | undefined

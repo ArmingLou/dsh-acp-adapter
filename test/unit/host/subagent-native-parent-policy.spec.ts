@@ -106,7 +106,12 @@ async function setup(residual: ResidualBinding) {
   ctx.llm.registerAdapter(['acp-old', 'deepseek', 'acp-child'], llm)
   const mountGuard = (): Fiber => ctx.plugin((scope) => installAcpBackendGuard(scope, { sidecar }))
   const firstGuard = await mountGuard()
-  const parent = await ctx.agentLoop.create(SessionId('parent'), { provider: 'acp-old', model: 'local' })
+  const parent = (
+    await ctx.agents.create({
+      sessionId: SessionId('parent'),
+      agentOptions: { provider: 'acp-old', model: 'local' },
+    })
+  ).agent
   await send(parent)
   expect(llm.calls).toEqual(['acp-old'])
   const binding: AcpBindingData = {

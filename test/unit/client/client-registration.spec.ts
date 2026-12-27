@@ -14,8 +14,8 @@ describe('client contribution', () => {
       'uiWorkspace',
       'sidebarRight',
       'configForms',
-      'remote.settings',
-      'remote.session',
+      'remote:settings',
+      'remote:session',
     ])
   })
 
@@ -99,7 +99,7 @@ describe('client contribution', () => {
     })
     const dispose = await apply(ctx as never)
     expect(lifecycle).toEqual(['mount'])
-    expect(uiInjects).toEqual([[...inject, 'remote.dshAcp'], ['remote.subagents', 'uiSession'], ['uiSession']])
+    expect(uiInjects).toEqual([[...inject, 'remote:dshAcp'], ['remote:subagents', 'uiSession'], ['uiSession']])
     expect(definitions).toHaveLength(4)
     expect(injections).toEqual(
       expect.arrayContaining([

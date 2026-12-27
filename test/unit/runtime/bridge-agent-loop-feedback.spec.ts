@@ -17,7 +17,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
 import { installNativeToolRuntime } from '../../support/tool-runtime.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'bridge-feedback': { kind: 'bridge-feedback' }
   }
@@ -168,10 +168,12 @@ async function createHarness(sessionId: string) {
 
   const adapter = new ScriptedAdapter()
   ctx.llm.registerAdapter(['bridge-feedback-test'], adapter)
-  const agent = await ctx.agentLoop.create(SessionId(sessionId), {
-    provider: 'bridge-feedback-test',
-    model: 'scripted',
-  })
+  const agent = (
+    await ctx.agents.create({
+      sessionId: SessionId(sessionId),
+      agentOptions: { provider: 'bridge-feedback-test', model: 'scripted' },
+    })
+  ).agent
   const assembly = await ctx.systemPrompt.assemble({ scope: agent })
   const lease = (await createDshToolBridge(
     ctx as never,

@@ -4,6 +4,26 @@
 
 User-facing changes and upgrade notes. See [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for publication dates, exact installation instructions, and checksums. Historical entries were reconstructed from tag diffs; npm packages were not republished.
 
+## 0.2.1-rc.2.8
+
+### 中文
+
+- 兼容 DSH `0.4.0-rc.1`：开发目标、peer 版本与 `engines.dsh` 一并升到 `0.4.0-rc.1`；Cordis 4.3、`cordis-plugin-group` / `cordis-plugin-loader` 1.3、`schemastery` 3.21 跟随宿主升级。
+- 移除已不再发布的 `@deepseek-ai/dsh-workflow` 开发依赖，并新增 `@deepseek-ai/dsh-agent-loop-testkit` 开发依赖以复用宿主测试替身。
+- 客户端注入键改用 0.4 的冒号语法（`remote:settings`、`remote:session`、`remote:subagents`、`remote:dshAcp`），属性访问保持点号不变。
+- 测试迁移到 `ctx.agents.create(...)`（取返回句柄的 `.agent`）与 `registerTestAgent(ctx, agent)`，不再依赖已移除的 `agentLoop.create` / `agents.register`。
+- LLM `MessageSourceMap` 类型扩充改声明到 `@deepseek-ai/dsh-llm/types`；`check-devin-live` 删除已由 `dsh-agent-team` 声明的旧 `team/message/*` 事件声明。
+- 无用户可见行为变化；升级后需重启 dsh 使新宿主类型/协议生效。
+
+### English
+
+- Compatible with DSH `0.4.0-rc.1`: the development target, peer versions and `engines.dsh` now name that release, while Cordis 4.3, `cordis-plugin-group` / `cordis-plugin-loader` 1.3 and `schemastery` 3.21 follow the host.
+- Removed the no-longer-published `@deepseek-ai/dsh-workflow` development dependency and added `@deepseek-ai/dsh-agent-loop-testkit` for the host test doubles.
+- Client injection keys use the 0.4 colon syntax (`remote:settings`, `remote:session`, `remote:subagents`, `remote:dshAcp`); property access keeps dot notation.
+- Tests migrated to `ctx.agents.create(...)` (taking `.agent` from the returned handle) and `registerTestAgent(ctx, agent)` instead of the removed `agentLoop.create` / `agents.register`.
+- LLM `MessageSourceMap` augmentations now declare against `@deepseek-ai/dsh-llm/types`; `check-devin-live` drops the legacy `team/message/*` event declarations that `dsh-agent-team` now owns.
+- No user-visible behavior change; restart dsh after upgrading so the new host types/protocols take effect.
+
 ## 0.2.1-rc.2.7
 
 ### 中文
