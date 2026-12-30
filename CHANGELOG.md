@@ -4,6 +4,20 @@
 
 User-facing changes and upgrade notes. See [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for publication dates, exact installation instructions, and checksums. Historical entries were reconstructed from tag diffs; npm packages were not republished.
 
+## 0.2.1-rc.2.9
+
+### 中文
+
+- 兼容 DSH `0.4.0-rc.2`：开发目标与 peer 版本升到 `0.4.0-rc.2`；`engines.dsh` 保持 `>=0.4.0-rc.1 <0.5.0-0`。
+- 双锁（`pnpm-lock.yaml`、`package-lock.json`）按 `0.4.0-rc.2` 重建。
+- 无运行时代码变化；升级后需重启 dsh 使新宿主生效。
+
+### English
+
+- Compatible with DSH `0.4.0-rc.2`: the development target and peer versions now name that release; `engines.dsh` stays `>=0.4.0-rc.1 <0.5.0-0`.
+- Both lockfiles (`pnpm-lock.yaml`, `package-lock.json`) rebuilt against `0.4.0-rc.2`.
+- No runtime code change; restart dsh after upgrading so the new host takes effect.
+
 ## 0.2.1-rc.2.8
 
 ### 中文
