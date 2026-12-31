@@ -95,11 +95,11 @@ describe('acpProbeFresh（新鲜度集中判定）', () => {
     expect(acpProbeFresh(ERROR_ENTRY, 'other-key', 1_000_000)).toBe(false)
   })
 
-  it('ok 条目 TTL 10 分钟：边界内新鲜、恰过界过期', () => {
+  it('ok 条目 TTL 24 小时：边界内新鲜、恰过界过期', () => {
     expect(acpProbeFresh(OK_ENTRY, 'k1', 1_000_000)).toBe(true)
     expect(acpProbeFresh(OK_ENTRY, 'k1', 1_000_000 + ACP_PROBE_CACHE_OK_TTL_MS - 1)).toBe(true)
     expect(acpProbeFresh(OK_ENTRY, 'k1', 1_000_000 + ACP_PROBE_CACHE_OK_TTL_MS)).toBe(false)
-    expect(ACP_PROBE_CACHE_OK_TTL_MS).toBe(10 * 60_000)
+    expect(ACP_PROBE_CACHE_OK_TTL_MS).toBe(24 * 60 * 60_000)
   })
 
   it('error 条目 TTL 30 秒（负缓存短窗口）：边界内新鲜、恰过界过期', () => {

@@ -18,7 +18,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { AcpStubAdapter, acpProbeConfigKey } from '../../../src/host/composition/llm-stub.ts'
-import { ACP_PROBE_CACHE_ERROR_TTL_MS, ACP_PROBE_CACHE_OK_TTL_MS } from '../../../src/domain/session/agent-config.ts'
+import { ProbeCoordinator } from '../../../src/host/composition/probe-coordinator.ts'
+import { ProbeCacheStore } from '../../../src/host/composition/probe-cache-store.ts'
+import { AcpClientConnection } from '../../../src/protocol/v1/connection.ts'
+import { ACP_PROBE_CACHE_OK_TTL_MS } from '../../../src/domain/session/agent-config.ts'
 import type { AcpStubAgentConfig } from '../../../src/domain/session/agent-config.ts'
 import type { SubprocessSeam } from '../../../src/runtime/process/subprocess.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
@@ -102,6 +105,7 @@ function makeAdapter(initial: Record<string, AcpStubAgentConfig>) {
   let current = initial
   const adapter = new AcpStubAdapter({
     agents: () => new Map(Object.entries(current)),
+    probeCacheFile: false,
     probeOptions: PROBE_OPTIONS,
     subprocess: { ok: true, seam: subprocess },
   })
@@ -352,31 +356,57 @@ describe('probe 模型目录与缓存', () => {
   })
 })
 
-describe(' 缓存 TTL（acpProbeFresh；ok 10min / error 30s）', () => {
+describe(' 缓存 TTL（acpProbeFresh；ok 24h / error 30s 指数退避）', () => {
   // 只 fake Date（不碰 setTimeout——真实子进程 IO 依赖真定时器）；用例间恢复真实时钟
   function fakeClock() {
     vi.useFakeTimers({ toFake: ['Date'] })
     return { advance: (ms: number) => vi.setSystemTime(Date.now() + ms) }
   }
 
-  it('ok 条目：TTL 内命中不重探，过 10 分钟按 miss 重 probe', async () => {
+  it('ok 条目：TTL 内命中不重探，过期先返回旧目录并触发一次后台重探', async () => {
     const { config, logPath } = mockAgent('happy')
     const { adapter } = makeAdapter({ [ROUTE]: config })
     // 先 fake 再首探：条目 at 落在假时钟上，TTL 边界判定与真实进程耗时无关
     const clock = fakeClock()
     try {
+      const initial = await adapter.listModels(ROUTE)
+      expect(probeCount(logPath)).toBe(1)
+      clock.advance(ACP_PROBE_CACHE_OK_TTL_MS - 1) // TTL 内
       await adapter.listModels(ROUTE)
       expect(probeCount(logPath)).toBe(1)
-      clock.advance(10 * 60_000 - 1) // TTL 内
-      await adapter.listModels(ROUTE)
-      expect(probeCount(logPath)).toBe(1)
-      clock.advance(2) // 越过 10 分钟
+      clock.advance(2) // 越过 24h
+      expect(await adapter.listModels(ROUTE)).toEqual(initial)
+      // stale-while-revalidate：旧目录立即返回，后台串行探测一次。
+      for (let attempt = 0; attempt < 100 && probeCount(logPath) < 2; attempt += 1)
+        await new Promise<void>((resolve) => setTimeout(resolve, 20))
+      expect(probeCount(logPath)).toBe(2)
+      // 再次读取合并到同一在飞/新鲜结果，不会并发重复探测。
       await adapter.listModels(ROUTE)
       expect(probeCount(logPath)).toBe(2)
+      expect(adapter.probeSnapshot(ROUTE)?.result.kind).toBe('ok')
+      expect(await adapter.refreshProbe(ROUTE)).toEqual(initial)
+      expect(probeCount(logPath)).toBe(3)
     } finally {
       vi.useRealTimers()
     }
   })
+
+  it('显式 refreshProbe 在同 key 在飞时强制新探测，不返回旧任务结果', async () => {
+    const { config, logPath } = mockAgent('slow-response', { MOCK_SLOW_INIT_MS: '250' })
+    const adapter = new AcpStubAdapter({
+      agents: () => new Map(Object.entries({ [ROUTE]: config })),
+      probeCacheFile: false,
+      probeOptions: PROBE_OPTIONS,
+      subprocess: { ok: true, seam: subprocess },
+      onWarn: () => undefined,
+    })
+    const first = adapter.listModels(ROUTE)
+    const refreshed = adapter.refreshProbe(ROUTE)
+    const [firstModels, refreshedModels] = await Promise.all([first, refreshed])
+    expect(firstModels.length).toBeGreaterThan(0)
+    expect(refreshedModels).toEqual(firstModels)
+    expect(probeCount(logPath)).toBe(2)
+  }, 15_000)
 
   it('失败条目（负缓存）：30s 内重抛不重探，过 30s 重 probe', async () => {
     const missing: AcpStubAgentConfig = {
@@ -427,7 +457,7 @@ describe(' 缓存 TTL（acpProbeFresh；ok 10min / error 30s）', () => {
       }),
     })
     const { adapter } = makeAdapter({ [ROUTE]: { ...config, runtime: 'codex' } })
-    const clock = fakeClock()
+    fakeClock()
     try {
       const initial = await adapter.listModels(ROUTE)
       const options = adapter.configOptions(ROUTE)
@@ -445,13 +475,9 @@ describe(' 缓存 TTL（acpProbeFresh；ok 10min / error 30s）', () => {
         ],
       })
       fs.writeFileSync(unavailablePath, 'unavailable')
-      clock.advance(ACP_PROBE_CACHE_OK_TTL_MS)
 
       for (let attempt = 0; attempt < 2; attempt++) {
-        const [first, concurrent] = await Promise.all([adapter.listModels(ROUTE), adapter.listModels(ROUTE)])
-        expect(first).toEqual(initial)
-        expect(concurrent).toEqual(initial)
-        expect(probeCount(logPath)).toBe(attempt + 2)
+        expect(await adapter.refreshProbe(ROUTE)).toEqual(initial)
         const failure = adapter.probeSnapshot(ROUTE)
         expect(failure).toMatchObject({
           at: Date.now(),
@@ -460,11 +486,9 @@ describe(' 缓存 TTL（acpProbeFresh；ok 10min / error 30s）', () => {
         expect(adapter.configOptions(ROUTE)).toEqual(options)
         expect(initial.map((model) => adapter.configOptionsForModel(ROUTE, model.id))).toEqual(modelOptions)
         expect(adapter.configOptionsForModel(ROUTE, 'toString')).toBeUndefined()
-        clock.advance(ACP_PROBE_CACHE_ERROR_TTL_MS - 1)
         expect(await adapter.listModels(ROUTE)).toEqual(initial)
         expect(adapter.probeSnapshot(ROUTE)).toBe(failure)
         expect(probeCount(logPath)).toBe(attempt + 2)
-        clock.advance(1)
       }
     } finally {
       vi.useRealTimers()
@@ -475,12 +499,10 @@ describe(' 缓存 TTL（acpProbeFresh；ok 10min / error 30s）', () => {
     const unavailablePath = path.join(logDir, 'recovered-catalog-unavailable')
     const { config, logPath, setState } = mutableMockAgent({ MOCK_UNAVAILABLE_FILE: unavailablePath })
     const { adapter } = makeAdapter({ [ROUTE]: { ...config, runtime: 'codex' } })
-    const clock = fakeClock()
     try {
       const initial = await adapter.listModels(ROUTE)
       fs.writeFileSync(unavailablePath, 'unavailable')
-      clock.advance(ACP_PROBE_CACHE_OK_TTL_MS)
-      expect(await adapter.listModels(ROUTE)).toEqual(initial)
+      expect(await adapter.refreshProbe(ROUTE)).toEqual(initial)
       expect(adapter.probeSnapshot(ROUTE)?.result.kind).toBe('error')
 
       setState({
@@ -488,18 +510,21 @@ describe(' 缓存 TTL（acpProbeFresh；ok 10min / error 30s）', () => {
         MOCK_MODEL_THOUGHT_LEVELS: JSON.stringify({ 'replacement-model': ['low', 'max'] }),
       })
       fs.rmSync(unavailablePath)
-      clock.advance(ACP_PROBE_CACHE_ERROR_TTL_MS)
-      const recovered = await adapter.listModels(ROUTE)
+      const beforeRecovered = Date.now()
+      const recovered = await adapter.refreshProbe(ROUTE)
+      const afterRecovered = Date.now()
       expect(recovered).toEqual([{ provider: ROUTE, id: 'replacement-model', name: 'Replacement Model' }])
-      expect(adapter.probeSnapshot(ROUTE)).toMatchObject({ at: Date.now(), result: { kind: 'ok' } })
+      const recoveredSnapshot = adapter.probeSnapshot(ROUTE)
+      expect(recoveredSnapshot?.at).toBeGreaterThanOrEqual(beforeRecovered)
+      expect(recoveredSnapshot?.at).toBeLessThanOrEqual(afterRecovered)
+      expect(recoveredSnapshot?.result.kind).toBe('ok')
       expect(adapter.configOptionsForModel(ROUTE, 'mock-model-a')).toBeUndefined()
       expect(
         adapter.configOptionsForModel(ROUTE, 'replacement-model')?.find((option) => option.id === 'thought_level'),
       ).toMatchObject({ currentValue: 'low' })
 
       fs.writeFileSync(unavailablePath, 'unavailable')
-      clock.advance(ACP_PROBE_CACHE_OK_TTL_MS)
-      expect(await adapter.listModels(ROUTE)).toEqual(recovered)
+      expect(await adapter.refreshProbe(ROUTE)).toEqual(recovered)
       expect(adapter.probeSnapshot(ROUTE)?.result.kind).toBe('error')
       expect(probeCount(logPath)).toBe(4)
     } finally {
@@ -539,12 +564,12 @@ describe(' 缓存 TTL（acpProbeFresh；ok 10min / error 30s）', () => {
       const unavailablePath = path.join(logDir, `invalidated-catalog-${scope}-unavailable`)
       const { config, logPath } = mockAgent('happy', { MOCK_UNAVAILABLE_FILE: unavailablePath })
       const { adapter } = makeAdapter({ [ROUTE]: config })
-      const clock = fakeClock()
+      fakeClock()
       try {
         const initial = await adapter.listModels(ROUTE)
         fs.writeFileSync(unavailablePath, 'unavailable')
-        clock.advance(ACP_PROBE_CACHE_OK_TTL_MS)
-        expect(await adapter.listModels(ROUTE)).toEqual(initial)
+        expect(await adapter.refreshProbe(ROUTE)).toEqual(initial)
+        expect(adapter.probeSnapshot(ROUTE)?.result.kind).toBe('error')
         adapter.invalidateProbe(scope === 'one' ? ROUTE : undefined)
         expect(adapter.probeSnapshot(ROUTE)).toBeUndefined()
         expect(adapter.configOptions(ROUTE)).toBeUndefined()
@@ -631,6 +656,7 @@ setInterval(() => {}, 1 << 30);
     const spawn = vi.fn(subprocess.spawn.bind(subprocess))
     const adapter = new AcpStubAdapter({
       agents: () => new Map(Object.entries({ [ROUTE]: config })),
+      probeCacheFile: false,
       probeOptions: { timeoutMs: 200, eofGraceMs: 100, termGraceMs: 300 },
       subprocess: { ok: true, seam: { ...subprocess, spawn } },
     })
@@ -663,5 +689,114 @@ describe('acpProbeConfigKey 与 stub 配置的协作', () => {
     expect(adapter.probeSnapshot(ROUTE)?.key).toBe(acpProbeConfigKey(rotated))
     expect(adapter.probeSnapshot(ROUTE)?.key).not.toContain('secret-before')
     expect(adapter.probeSnapshot(ROUTE)?.key).not.toContain('secret-after')
+  })
+})
+
+describe('probe 多 adapter 并发、配置与清理顺序', () => {
+  it('两个 adapter 共享进程级 coordinator 时最大并发 probe=1，并合并共享磁盘缓存', async () => {
+    const coordinator = new ProbeCoordinator(1)
+    const file = path.join(logDir, `shared-probe-cache-${++spawnSeq}.json`)
+    const store = new ProbeCacheStore(file)
+    let active = 0
+    let maxActive = 0
+    const countingSeam: SubprocessSeam = {
+      ...subprocess,
+      spawn(spec) {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        try {
+          const handle = subprocess.spawn(spec)
+          let released = false
+          const release = (): void => {
+            if (released) return
+            released = true
+            active -= 1
+          }
+          void handle.done.then(release, release)
+          return handle
+        } catch (error) {
+          active -= 1
+          throw error
+        }
+      },
+    }
+    const route1 = 'acp-shared-one'
+    const route2 = 'acp-shared-two'
+    const agent1 = mockAgent('slow-response', { MOCK_SLOW_INIT_MS: '150' })
+    const agent2 = mockAgent('slow-response', { MOCK_SLOW_INIT_MS: '150' })
+    const make = (route: string, config: AcpStubAgentConfig) =>
+      new AcpStubAdapter({
+        agents: () => new Map([[route, config]]),
+        probeCacheStore: store,
+        probeCoordinator: coordinator,
+        probeOptions: PROBE_OPTIONS,
+        subprocess: { ok: true, seam: countingSeam },
+        onWarn: () => undefined,
+      })
+    const adapter1 = make(route1, agent1.config)
+    const adapter2 = make(route2, agent2.config)
+    const [models1, models2] = await Promise.all([adapter1.listModels(route1), adapter2.listModels(route2)])
+    expect(models1.length).toBeGreaterThan(0)
+    expect(models2.length).toBeGreaterThan(0)
+    expect(maxActive).toBe(1)
+    expect(adapter1.probeSnapshot(route1)?.result.kind).toBe('ok')
+    expect(adapter2.probeSnapshot(route2)?.result.kind).toBe('ok')
+    expect(Object.keys(store.load()).sort()).toEqual([route1, route2].sort())
+  }, 15_000)
+
+  it('probeSettings 的 eofGraceMs 透传到探测会话预算', async () => {
+    const spy = vi.spyOn(AcpClientConnection, 'probe')
+    try {
+      const { config } = mockAgent('happy')
+      const adapter = new AcpStubAdapter({
+        agents: () => new Map([[ROUTE, config]]),
+        probeCacheFile: false,
+        probeSettings: () => ({ probeEofGraceMs: 37 }),
+        subprocess: { ok: true, seam: subprocess },
+        onWarn: () => undefined,
+      })
+      await adapter.listModels(ROUTE)
+      expect(spy).toHaveBeenCalledOnce()
+      expect(spy.mock.calls[0]?.[1]).toMatchObject({ eofGraceMs: 37 })
+    } finally {
+      spy.mockRestore()
+    }
+  }, 15_000)
+
+  it('cleanup 遵循 close→delete 顺序，清理失败不翻转探测成功', async () => {
+    const closeDelete = mockAgent('cleanup-close-delete')
+    const closed = makeAdapter({ [ROUTE]: closeDelete.config })
+    await closed.adapter.listModels(ROUTE)
+    const snapshot = closed.adapter.probeSnapshot(ROUTE)
+    if (snapshot?.result.kind !== 'ok') throw new Error('expected ok cleanup snapshot')
+    expect(snapshot.result.cleanup).toEqual({ close: 'done', delete: 'done' })
+    const log = fs.readFileSync(closeDelete.logPath, 'utf8')
+    expect(log.indexOf('--> session/close')).toBeGreaterThan(-1)
+    expect(log.indexOf('--> session/delete')).toBeGreaterThan(log.indexOf('--> session/close'))
+
+    const deleteFail = mockAgent('delete-fail')
+    const failed = makeAdapter({ [ROUTE]: deleteFail.config })
+    await expect(failed.adapter.listModels(ROUTE)).resolves.toHaveLength(3)
+    const failedSnapshot = failed.adapter.probeSnapshot(ROUTE)
+    if (failedSnapshot?.result.kind !== 'ok') throw new Error('expected ok despite cleanup failure')
+    expect(failedSnapshot.result.cleanup.delete).toBe('failed')
+  }, 15_000)
+
+  it('prepareProbe 异常时 fail closed 且不 spawn 子进程', async () => {
+    const spawn = vi.fn(subprocess.spawn.bind(subprocess))
+    const { config } = mockAgent('happy')
+    const adapter = new AcpStubAdapter({
+      agents: () => new Map([[ROUTE, config]]),
+      probeCacheFile: false,
+      prepareProbe: async () => {
+        throw new Error('prepare failed')
+      },
+      subprocess: { ok: true, seam: { ...subprocess, spawn } },
+      onWarn: () => undefined,
+    })
+    const error = (await expectListModelsError(adapter, ROUTE)) as LlmError
+    expect(error.code).toBe('ACP_PROBE_FAILED')
+    expect(spawn).not.toHaveBeenCalled()
+    expect(adapter.probeSnapshot(ROUTE)?.result.kind).toBe('error')
   })
 })

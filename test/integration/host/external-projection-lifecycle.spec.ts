@@ -167,11 +167,9 @@ async function fixture(repair = false, catalogBarrier = false) {
   if (repair) {
     const seed = Sidecar.createAcpSidecar({ root: join(home, 'dsh-acp') })
     try {
-      const projector = new ExternalSubagentProjector(
+      const stalled = new ExternalSubagentProjector(
         {
-          create: async () => {
-            throw new Error('unused')
-          },
+          create: () => new Promise<never>(() => undefined),
           open: async () => {
             throw new Error('unused')
           },
@@ -179,10 +177,12 @@ async function fixture(repair = false, catalogBarrier = false) {
         seed,
         detachedSessionData(),
       )
-      await expect(
-        projector.project(observation, { ...projectionContext, flushParent: async () => false }),
-      ).rejects.toThrow('PARENT_NOT_DURABLE')
-      await projector.close()
+      void stalled
+        .project(observation, { ...projectionContext, flushParent: async () => true })
+        .catch(() => undefined)
+      await vi.waitFor(async () => {
+        expect((await seed.listRepairQueueActivities()).map((row) => row.status)).toEqual(['running'])
+      })
     } finally {
       await seed.dispose()
     }
@@ -301,6 +301,32 @@ it('retains the original persistence instance through provider withdrawal and re
   expect(f.order.indexOf('released:1')).toBeGreaterThan(f.order.indexOf('close:1'))
   expect(f.records.get(child!)!.events.at(-1)?.type).toBe('turn/end')
   await expect(f.start()).rejects.toThrow('PERSISTENCE_UNAVAILABLE')
+  const stalled = new ExternalSubagentProjector(
+    {
+      create: () => new Promise<never>(() => undefined),
+      open: async () => {
+        throw new Error('unused')
+      },
+    },
+    f.sidecar,
+    detachedSessionData(),
+  )
+  void stalled
+    .project(
+      { ...observation, vendorDelegationKey: 'interrupted' },
+      {
+        profileId: 'claude',
+        bindingGeneration: 1,
+        rootAcpSessionId: 'root',
+        parentDshSessionId: f.parent.id,
+        parentCwd: f.parent.header.cwd ?? '/tmp',
+        flushParent: async () => true,
+      },
+    )
+    .catch(() => undefined)
+  await vi.waitFor(async () => {
+    expect((await f.sidecar.listRepairQueueActivities()).map((row) => row.status)).toEqual(['running'])
+  })
   await f.mountPersistence()
   await vi.waitFor(() => expect(f.order).toContain('create:2'))
   expect(f.order.filter((event) => event === 'create:1')).toHaveLength(2)

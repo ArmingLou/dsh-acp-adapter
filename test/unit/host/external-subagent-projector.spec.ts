@@ -11,7 +11,8 @@ import { SessionAlreadyExistsError, SessionPersistenceNotFoundError } from '@dee
 import type { SessionHandle, SessionHandleReadResult } from '@deepseek-ai/dsh-session-persistence'
 import { SessionId, SessionLogOffset, snapshotSessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionHeader, SessionEvent, SessionSeedEventState } from '@deepseek-ai/dsh-session'
-import { createAcpSidecar } from '../../../src/persistence/sidecar.ts'
+import { DatabaseSync } from 'node:sqlite'
+import { ACP_SIDECAR_DB_FILENAME, createAcpSidecar } from '../../../src/persistence/sidecar.ts'
 import { detachedSessionData } from '../../support/memory-session-data.ts'
 import { BlockAssembler, expandAssistantStream } from '@deepseek-ai/dsh-llm'
 import { foldSubagentDescriptor, SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
@@ -99,12 +100,16 @@ describe('external subagent projector', () => {
       const order: string[] = []
       const persistence = handleStorage(records, order, eventState)
       const activities: Array<{ status: string; rawDetail?: string }> = []
-      const projector = new ExternalSubagentProjector(persistence, {
-        upsertActivity: vi.fn(async (row) => {
-          activities.push(row)
-          return row as never
-        }),
-      }, detachedSessionData())
+      const projector = new ExternalSubagentProjector(
+        persistence,
+        {
+          upsertActivity: vi.fn(async (row) => {
+            activities.push(row)
+            return row as never
+          }),
+        },
+        detachedSessionData(),
+      )
       const result = await projector.project(observation, {
         profileId: 'claude',
         bindingGeneration: 1,
@@ -143,7 +148,11 @@ describe('external subagent projector', () => {
   it('is idempotent for the same evidence and rejects when the parent has no durability seam', async () => {
     const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
     const persistence = handleStorage(records)
-    const projector = new ExternalSubagentProjector(persistence, { upsertActivity: async (row) => row as never }, detachedSessionData())
+    const projector = new ExternalSubagentProjector(
+      persistence,
+      { upsertActivity: async (row) => row as never },
+      detachedSessionData(),
+    )
     const context = {
       profileId: 'claude',
       bindingGeneration: 1,
@@ -162,9 +171,13 @@ describe('external subagent projector', () => {
 
   it('persists a stream whose content and usage reproduce the reported result', async () => {
     const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
-    const projector = new ExternalSubagentProjector(handleStorage(records), {
-      upsertActivity: async (row) => row as never,
-    }, detachedSessionData())
+    const projector = new ExternalSubagentProjector(
+      handleStorage(records),
+      {
+        upsertActivity: async (row) => row as never,
+      },
+      detachedSessionData(),
+    )
     const result = await projector.project(
       { ...observation, usage: { inputTokens: 10, outputTokens: 3, source: 'agent-structured-live' } },
       {
@@ -192,9 +205,13 @@ describe('external subagent projector', () => {
     'rejects a stored current projection with %s',
     async (corruption) => {
       const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
-      const projector = new ExternalSubagentProjector(handleStorage(records), {
-        upsertActivity: async (row) => row as never,
-      }, detachedSessionData())
+      const projector = new ExternalSubagentProjector(
+        handleStorage(records),
+        {
+          upsertActivity: async (row) => row as never,
+        },
+        detachedSessionData(),
+      )
       const context = {
         profileId: 'claude',
         bindingGeneration: 1,
@@ -243,12 +260,16 @@ describe('external subagent projector', () => {
       }
     })
     const statuses: string[] = []
-    const projector = new ExternalSubagentProjector(storage, {
-      upsertActivity: async (row) => {
-        statuses.push(row.status)
-        return row as never
+    const projector = new ExternalSubagentProjector(
+      storage,
+      {
+        upsertActivity: async (row) => {
+          statuses.push(row.status)
+          return row as never
+        },
       },
-    }, detachedSessionData())
+      detachedSessionData(),
+    )
     await expect(
       projector.project(observation, {
         profileId: 'claude',
@@ -259,7 +280,8 @@ describe('external subagent projector', () => {
         flushParent: async () => true,
       }),
     ).rejects.toThrow('disk unavailable')
-    expect(statuses).toEqual(['running', 'failed'])
+    // 瞬时失败不再落 failed 终态（会被 repair queue 出队）；保留 running 供修复重试。
+    expect(statuses).toEqual(['running'])
     expect(order.at(-1)).toBe('write-close')
   })
 
@@ -271,10 +293,14 @@ describe('external subagent projector', () => {
       const original = structuredClone(row)
       const storage = handleStorage()
       const update = vi.fn(async (row) => row)
-      const projector = new ExternalSubagentProjector(storage, {
-        upsertActivity: update,
-        listProjectedSubagentActivities: async () => [row] as never,
-      }, detachedSessionData())
+      const projector = new ExternalSubagentProjector(
+        storage,
+        {
+          upsertActivity: update,
+          listProjectedSubagentActivities: async () => [row] as never,
+        },
+        detachedSessionData(),
+      )
       await expect(projector.repairInterrupted()).resolves.toEqual({ committed: 0, repaired: 0, conflicted: 0 })
       expect(row).toEqual(original)
       expect(storage.create).not.toHaveBeenCalled()
@@ -351,6 +377,49 @@ describe('external subagent projector', () => {
     },
   )
 
+  it('retries a transient publishChild failure from the repair queue instead of dropping the failed row', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-acp-projection-retry-'))
+    const sidecar = createAcpSidecar({ root })
+    const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
+    records.set('parent', { meta: { id: 'parent', cwd: '/tmp' } as never, events: [] })
+    const persistence = handleStorage(records)
+    persistence.create.mockRejectedValueOnce(new Error('simulated projection commit failure'))
+    const context = {
+      profileId: 'claude',
+      bindingGeneration: 1,
+      rootAcpSessionId: 'root',
+      parentDshSessionId: 'parent',
+      parentCwd: '/tmp',
+      flushParent: async () => true,
+    }
+    try {
+      const first = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData())
+      await expect(first.project(observation, context)).rejects.toThrow('simulated projection commit failure')
+      expect((await sidecar.listRepairQueueActivities())).toHaveLength(1)
+
+      const publish = vi
+        .fn<() => Promise<void>>()
+        .mockRejectedValueOnce(new Error('transient publish failure'))
+        .mockResolvedValueOnce(undefined)
+      const repair = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData(), publish)
+      await expect(repair.repairInterrupted()).resolves.toEqual({ committed: 0, repaired: 0, conflicted: 1 })
+      expect(publish).toHaveBeenCalledOnce()
+      // 瞬时失败保留队列条目与 running 状态，后续 repair 继续重试。
+      const queued = await sidecar.listRepairQueueActivities()
+      expect(queued).toHaveLength(1)
+      expect(queued[0]?.status).toBe('running')
+
+      await expect(repair.repairInterrupted()).resolves.toEqual({ committed: 1, repaired: 0, conflicted: 0 })
+      expect(publish).toHaveBeenCalledTimes(2)
+      expect(await sidecar.listRepairQueueActivities()).toEqual([])
+      const restored = (await sidecar.activitySnapshot(SessionId(queued[0]!.dshSessionId))).at(-1)
+      expect(restored?.status).toBe('completed')
+    } finally {
+      await sidecar.dispose().catch(() => undefined)
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('migrates authenticated V3 sidecar transactions through the released catalog and publishes discovery after commit', async () => {
     const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
     records.set('parent', { meta: { id: 'parent', cwd: '/tmp' } as never, events: [] })
@@ -425,14 +494,15 @@ describe('external subagent projector', () => {
           flushParent: async () => true,
         },
       )
-      const [stored] = await sidecar.listProjectedSubagentActivities()
+      const storedRows = await sidecar.activitySnapshot(SessionId(result!.childSessionId))
+      const stored = storedRows.at(-1)
       expect(stored?.rawDetail?.length).toBeLessThan(16_384)
       expect(() => JSON.parse(stored!.rawDetail!)).not.toThrow()
       expect(JSON.parse(stored!.rawDetail!)).toMatchObject({ projectionLabel: 'Inspect token=<redacted>' })
       expect(records.get(result!.childSessionId)?.events[0]).toMatchObject({
         data: { label: 'Inspect token=<redacted>' },
       })
-      await expect(projector.repairInterrupted()).resolves.toEqual({ committed: 1, repaired: 0, conflicted: 0 })
+      await expect(projector.repairInterrupted()).resolves.toEqual({ committed: 0, repaired: 0, conflicted: 0 })
     } finally {
       await sidecar.dispose()
       fs.rmSync(root, { recursive: true, force: true })
@@ -469,9 +539,23 @@ describe('external subagent projector', () => {
       },
     }
     try {
-      const first = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData())
+      // 模拟进程在 commit 失败后、失败状态落盘前崩溃：running 行应保留在队列。
+      const crashSidecar = new Proxy(sidecar, {
+        get(target, property) {
+          if (property === 'upsertActivity') {
+            return async (input: Parameters<typeof target.upsertActivity>[0]) => {
+              if (input.status === 'failed') throw new Error('simulated process crash')
+              return target.upsertActivity(input)
+            }
+          }
+          const value = Reflect.get(target, property, target) as unknown
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      const first = new ExternalSubagentProjector(persistence, crashSidecar, detachedSessionData())
       await expect(first.project(input, context)).rejects.toThrow('simulated projection commit failure')
       const [staged] = await sidecar.listProjectedSubagentActivities()
+      expect(staged?.status).toBe('running')
       const stagedDetail = JSON.parse(staged!.rawDetail!) as {
         task: { text: string }
         result: { text: string }
@@ -490,60 +574,124 @@ describe('external subagent projector', () => {
         totalTokens: 21,
       })
 
+      // 重开同一 DB 后应直接修复已入队的 running 外部记录，无需手工重新 upsert。
       await sidecar.dispose()
       sidecar = createAcpSidecar({ root })
+      {
+        const reopened = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData())
+        await expect(reopened.repairInterrupted()).resolves.toEqual({ committed: 1, repaired: 1, conflicted: 0 })
+        expect(await sidecar.listRepairQueueActivities()).toEqual([])
+        const restored = (await sidecar.activitySnapshot(SessionId(staged!.dshSessionId))).at(-1)
+        expect(restored?.status).toBe('completed')
+        const child = records.get(restored!.dshSessionId)!
+        const assistant = child.events.find((event) => event.type === 'assistant/message')
+        expect(assistant?.type === 'assistant/message' ? assistant.data.usage : undefined).toMatchObject({
+          inputTokens: 17,
+          outputTokens: 4,
+        })
+        expect(assistant?.type === 'assistant/message' ? assistant.data.message.source : undefined).toMatchObject({
+          model: 'provider/apiKey=<redacted>',
+        })
+        expect(JSON.stringify(child.events)).not.toContain('task-secret')
+        expect(JSON.stringify(child.events)).not.toContain('result-secret-value')
+
+        const brokenChildId = 'session-dsh-acp-broken-v5'
+        const broken = {
+          ...stagedDetail,
+          childSessionId: brokenChildId,
+          projectionHeader: { ...JSON.parse(staged!.rawDetail!).projectionHeader, id: brokenChildId },
+          usage: { ...stagedDetail.usage, inputTokens: '[redacted]' },
+        }
+        const unsupportedChildId = 'session-dsh-acp-unsupported-header'
+        const unsupported = {
+          ...broken,
+          childSessionId: unsupportedChildId,
+          projectionHeader: { ...broken.projectionHeader, id: unsupportedChildId, version: 999 },
+        }
+        const activity = (dshSessionId: string, detail: unknown) => ({
+          dshSessionId,
+          ownerDshSessionId: dshSessionId,
+          promptAnchorMessageId: EXTERNAL_SUBAGENT_ACTIVITY_ANCHOR,
+          activityId: 'external-subagent-record',
+          time: 300,
+          kind: 'delegated' as const,
+          status: 'running' as const,
+          presentation: 'test',
+          rawDetail: JSON.stringify(detail),
+        })
+        await sidecar.upsertActivity(activity(brokenChildId, broken))
+        await sidecar.upsertActivity(activity(unsupportedChildId, unsupported))
+        await expect(reopened.repairInterrupted()).resolves.toEqual({ committed: 0, repaired: 0, conflicted: 1 })
+        const afterRepair = await sidecar.listRepairQueueActivities()
+        expect(afterRepair.map((row) => row.dshSessionId)).toEqual([unsupportedChildId])
+        const brokenAfter = (await sidecar.activitySnapshot(SessionId(brokenChildId))).at(-1)
+        expect(brokenAfter?.status).toBe('failed')
+        expect(JSON.parse(brokenAfter!.rawDetail!)).toMatchObject({
+          childSessionId: brokenChildId,
+        })
+        await expect(reopened.repairInterrupted()).resolves.toEqual({ committed: 0, repaired: 0, conflicted: 0 })
+      }
+    } finally {
+      await sidecar.dispose().catch(() => undefined)
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('upgrades an old database with a running external row and no queue rows by bounded backfill on startup', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-acp-projection-upgrade-'))
+    let sidecar = createAcpSidecar({ root })
+    const records = new Map<string, { meta: SessionHeader; events: SessionEvent[] }>()
+    records.set('parent', { meta: { id: 'parent', cwd: '/tmp' } as never, events: [] })
+    const persistence = handleStorage(records)
+    persistence.create.mockRejectedValueOnce(new Error('simulated projection commit failure'))
+    const context = {
+      profileId: 'claude',
+      bindingGeneration: 1,
+      rootAcpSessionId: 'root',
+      parentDshSessionId: 'parent',
+      parentCwd: '/tmp',
+      flushParent: async () => true,
+    }
+    try {
+      const crashSidecar = new Proxy(sidecar, {
+        get(target, property) {
+          if (property === 'upsertActivity') {
+            return async (input: Parameters<typeof target.upsertActivity>[0]) => {
+              if (input.status === 'failed') throw new Error('simulated process crash')
+              return target.upsertActivity(input)
+            }
+          }
+          const value = Reflect.get(target, property, target) as unknown
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      const first = new ExternalSubagentProjector(persistence, crashSidecar, detachedSessionData())
+      await expect(first.project(observation, context)).rejects.toThrow('simulated projection commit failure')
+      const [staged] = await sidecar.listProjectedSubagentActivities()
+      expect(staged?.status).toBe('running')
+      await sidecar.dispose()
+
+      // 模拟旧版本数据库：历史 running 外部行已存在，但没有队列表/队列表为空。
+      const db = new DatabaseSync(path.join(root, ACP_SIDECAR_DB_FILENAME))
+      try {
+        db.exec('DROP TABLE external_subagent_repair_queue; DROP TABLE sidecar_meta')
+        const queueTable = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'external_subagent_repair_queue'")
+          .get()
+        expect(queueTable).toBeUndefined()
+      } finally {
+        db.close()
+      }
+
+      sidecar = createAcpSidecar({ root, externalRepairQueueBackfillMaxRows: 1 })
+      expect((await sidecar.listRepairQueueActivities()).map((row) => row.dshSessionId)).toEqual([staged!.dshSessionId])
       const reopened = new ExternalSubagentProjector(persistence, sidecar, detachedSessionData())
       await expect(reopened.repairInterrupted()).resolves.toEqual({ committed: 1, repaired: 1, conflicted: 0 })
-      const [restored] = await sidecar.listProjectedSubagentActivities()
+      expect(await sidecar.listRepairQueueActivities()).toEqual([])
+      const restored = (await sidecar.activitySnapshot(SessionId(staged!.dshSessionId))).at(-1)
       expect(restored?.status).toBe('completed')
-      const child = records.get(restored!.dshSessionId)!
-      const assistant = child.events.find((event) => event.type === 'assistant/message')
-      expect(assistant?.type === 'assistant/message' ? assistant.data.usage : undefined).toMatchObject({
-        inputTokens: 17,
-        outputTokens: 4,
-      })
-      expect(assistant?.type === 'assistant/message' ? assistant.data.message.source : undefined).toMatchObject({
-        model: 'provider/apiKey=<redacted>',
-      })
-      expect(JSON.stringify(child.events)).not.toContain('task-secret')
-      expect(JSON.stringify(child.events)).not.toContain('result-secret-value')
-
-      const brokenChildId = 'session-dsh-acp-broken-v5'
-      const broken = {
-        ...stagedDetail,
-        childSessionId: brokenChildId,
-        projectionHeader: { ...JSON.parse(staged!.rawDetail!).projectionHeader, id: brokenChildId },
-        usage: { ...stagedDetail.usage, inputTokens: '[redacted]' },
-      }
-      const unsupportedChildId = 'session-dsh-acp-unsupported-header'
-      const unsupported = {
-        ...broken,
-        childSessionId: unsupportedChildId,
-        projectionHeader: { ...broken.projectionHeader, id: unsupportedChildId, version: 999 },
-      }
-      const activity = (dshSessionId: string, detail: unknown) => ({
-        dshSessionId,
-        ownerDshSessionId: dshSessionId,
-        promptAnchorMessageId: EXTERNAL_SUBAGENT_ACTIVITY_ANCHOR,
-        activityId: 'external-subagent-record',
-        time: 300,
-        kind: 'delegated' as const,
-        status: 'running' as const,
-        presentation: 'test',
-        rawDetail: JSON.stringify(detail),
-      })
-      await sidecar.upsertActivity(activity(brokenChildId, broken))
-      await sidecar.upsertActivity(activity(unsupportedChildId, unsupported))
-      await expect(reopened.repairInterrupted()).resolves.toEqual({ committed: 1, repaired: 0, conflicted: 1 })
-      const afterRepair = await sidecar.listProjectedSubagentActivities()
-      expect(afterRepair.find((row) => row.dshSessionId === brokenChildId)?.status).toBe('failed')
-      expect(afterRepair.find((row) => row.dshSessionId === unsupportedChildId)?.status).toBe('running')
-      expect(JSON.parse(afterRepair.find((row) => row.dshSessionId === brokenChildId)!.rawDetail!)).toMatchObject({
-        childSessionId: brokenChildId,
-      })
-      await expect(reopened.repairInterrupted()).resolves.toEqual({ committed: 1, repaired: 0, conflicted: 0 })
     } finally {
-      await sidecar.dispose()
+      await sidecar.dispose().catch(() => undefined)
       fs.rmSync(root, { recursive: true, force: true })
     }
   })

@@ -89,18 +89,42 @@ describe('AcpRemoteService current public surface', () => {
       expect(changed).not.toHaveBeenCalled()
       throw new Error('offline')
     })
-    const { instance } = service({
+    const { ctx, instance } = service({
       registry: {
         agents: () => new Map([['devin', DEVIN]]),
         probeCacheFor: () => ({ invalidateProbe: () => {}, listModels: probe, probeSnapshot: () => undefined }),
         modelsChanged: changed,
       },
     })
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)
     await instance.health()
     expect(changed).not.toHaveBeenCalled()
     await instance.health({ recheck: true, agentId: 'devin' })
     expect(probe).toHaveBeenCalledOnce()
     expect(changed).toHaveBeenCalledExactlyOnceWith(['devin'])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('health recheck probe failed'))
+  })
+
+  it('recheck invokes refreshProbe exactly once and does not invalidate or call listModels', async () => {
+    const refreshProbe = vi.fn(async () => [])
+    const invalidateProbe = vi.fn()
+    const listModels = vi.fn(async () => [])
+    const { instance } = service({
+      registry: {
+        agents: () => new Map([['devin', DEVIN]]),
+        probeCacheFor: () => ({
+          refreshProbe,
+          invalidateProbe,
+          listModels,
+          probeSnapshot: () => undefined,
+        }),
+      },
+    })
+    await instance.health({ recheck: true, agentId: 'devin' })
+    expect(refreshProbe).toHaveBeenCalledOnce()
+    expect(refreshProbe).toHaveBeenCalledWith('acp-devin')
+    expect(invalidateProbe).not.toHaveBeenCalled()
+    expect(listModels).not.toHaveBeenCalled()
   })
 
   it('keeps the last explicit result after the runtime TTL and invalidates it when configuration changes', async () => {

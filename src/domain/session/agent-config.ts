@@ -79,28 +79,40 @@ function shortSecretHash(value: string): string {
 }
 
 /**
- * probe 缓存 TTL（固定策略）：成功条目 10 分钟、失败条目 30 秒
- * （负缓存短窗口——外部条件修复后无需等很久或重启；「重新检查」
- * （invalidateProbe）随时绕过 TTL）。
+ * probe 缓存 TTL：成功条目默认 24 小时（可由插件配置覆盖）；失败条目指数退避
+ * （30s 起，上限 1h）。「重新检查」走 refreshProbe 随时绕过 TTL 并保留
+ * lastGoodCatalog；invalidateProbe 是显式清空全部缓存/已验证目录。
  */
-export const ACP_PROBE_CACHE_OK_TTL_MS = 10 * 60_000
+export const ACP_PROBE_CACHE_OK_TTL_MS = 24 * 60 * 60_000
 export const ACP_PROBE_CACHE_ERROR_TTL_MS = 30_000
+export const ACP_PROBE_CACHE_ERROR_MAX_TTL_MS = 60 * 60_000
+
+/** 失败条目的指数退避窗口（attempts 从 1 计）：30s、60s、120s…封顶 1h。 */
+export function acpProbeErrorBackoffMs(attempts: number): number {
+  const exponent = Number.isFinite(attempts) ? Math.max(0, Math.min(Math.floor(attempts) - 1, 12)) : 0
+  return Math.min(ACP_PROBE_CACHE_ERROR_MAX_TTL_MS, ACP_PROBE_CACHE_ERROR_TTL_MS * 2 ** exponent)
+}
 
 /**
  * probe 缓存新鲜度判定（全仓唯一落点）：key 与当前配置的
- * {@link acpProbeConfigKey} 相等 **且** 未过期（按成功/失败取对应 TTL）。
- * llm-stub 的 listModels 命中过期条目按 miss 重 probe。设置页的最后一次
- * 明确检查状态不消费这个 TTL；它只在配置 key 改变时失效。
- * 结构参数化（只要 key/at/result.kind 三键），llm-stub 缓存条目与 remote 的
- * 结构面快照都直接适配。
+ * {@link acpProbeConfigKey} 相等 **且** 未过期（成功取探针 TTL，失败按
+ * attempts 取指数退避）。结构参数化（只要 key/at/result.kind 三键），
+ * llm-stub 缓存条目与 remote 的结构面快照都直接适配。
  */
 export function acpProbeFresh(
-  entry: { readonly key: string; readonly at: number; readonly result: { readonly kind: 'ok' | 'error' } },
+  entry: {
+    readonly key: string
+    readonly at: number
+    readonly attempts?: number
+    readonly result: { readonly kind: 'ok' | 'error' }
+  },
   key: string,
   now: number,
+  okTtlMs: number = ACP_PROBE_CACHE_OK_TTL_MS,
 ): boolean {
   if (entry.key !== key) return false
-  const ttl = entry.result.kind === 'ok' ? ACP_PROBE_CACHE_OK_TTL_MS : ACP_PROBE_CACHE_ERROR_TTL_MS
+  const ttl =
+    entry.result.kind === 'ok' ? okTtlMs : acpProbeErrorBackoffMs(entry.attempts ?? 1)
   return now - entry.at < ttl
 }
 

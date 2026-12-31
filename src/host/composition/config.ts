@@ -11,13 +11,31 @@ import {
 import type { AcpAgentConfig, AcpAgentId } from '../../domain/session/agent-config.ts'
 
 export type AcpToolApprovalPolicy = 'auto' | 'ask'
-export interface AcpSettings {
+export interface AcpRetentionSettings {
+  activityJournalRetentionDays?: number
+  activityJournalKeepRevisionsPerActivity?: number
+  activityJournalMaintenanceIntervalMs?: number
+  activityJournalPruneBatchSize?: number
+}
+export interface AcpProbeSettings {
+  probeCacheTtlMs?: number
+  probeAutoRefresh?: boolean
+  probeEofGraceMs?: number
+}
+export interface AcpSettings extends AcpRetentionSettings, AcpProbeSettings {
   agents: Record<string, AcpAgentConfig>
   toolApprovalDefault: AcpToolApprovalPolicy
 }
 export interface Config {
   agents: Volatile<Record<string, AcpAgentConfig>>
   toolApprovalDefault: Volatile<AcpToolApprovalPolicy>
+  activityJournalRetentionDays?: Volatile<number>
+  activityJournalKeepRevisionsPerActivity?: Volatile<number>
+  activityJournalMaintenanceIntervalMs?: Volatile<number>
+  activityJournalPruneBatchSize?: Volatile<number>
+  probeCacheTtlMs?: Volatile<number>
+  probeAutoRefresh?: Volatile<boolean>
+  probeEofGraceMs?: Volatile<number>
 }
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
@@ -135,7 +153,33 @@ export const acpSettingsSchema: ((value: unknown) => AcpSettings) & { toJSON(): 
     const agents: Record<string, AcpAgentConfig> = {}
     for (const [id, raw] of Object.entries(rawAgents)) agents[id] = agentConfigOf(id, raw)
     assertSingletonRuntimes(agents)
-    return { agents, toolApprovalDefault }
+    const retention: AcpRetentionSettings = {}
+    for (const key of [
+      'activityJournalRetentionDays',
+      'activityJournalKeepRevisionsPerActivity',
+      'activityJournalMaintenanceIntervalMs',
+      'activityJournalPruneBatchSize',
+    ] as const) {
+      const raw = value[key]
+      if (raw === undefined) continue
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || !Number.isInteger(raw))
+        throw new TypeError(`dsh-acp settings: "${key}" must be a non-negative integer`)
+      retention[key] = raw
+    }
+    const probe: AcpProbeSettings = {}
+    for (const key of ['probeCacheTtlMs', 'probeEofGraceMs'] as const) {
+      const raw = value[key]
+      if (raw === undefined) continue
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || !Number.isInteger(raw))
+        throw new TypeError(`dsh-acp settings: "${key}" must be a non-negative integer`)
+      probe[key] = raw
+    }
+    if (value['probeAutoRefresh'] !== undefined) {
+      if (typeof value['probeAutoRefresh'] !== 'boolean')
+        throw new TypeError('dsh-acp settings: "probeAutoRefresh" must be a boolean')
+      probe.probeAutoRefresh = value['probeAutoRefresh']
+    }
+    return { agents, toolApprovalDefault, ...retention, ...probe }
   },
   { toJSON: () => SettingsSchema.toJSON() },
 )
@@ -150,14 +194,29 @@ const AgentSchema = z.object({
   runtime: z.union([...ACP_AGENT_IDS]),
 })
 const AgentsSchema = z.dict(AgentSchema)
+const RetentionNumber = z.number()
 const SettingsSchema = z.object({
   agents: AgentsSchema.default({}),
   toolApprovalDefault: z.union(['auto', 'ask']).default('auto'),
+  activityJournalRetentionDays: RetentionNumber,
+  activityJournalKeepRevisionsPerActivity: RetentionNumber,
+  activityJournalMaintenanceIntervalMs: RetentionNumber,
+  activityJournalPruneBatchSize: RetentionNumber,
+  probeCacheTtlMs: RetentionNumber,
+  probeAutoRefresh: z.boolean(),
+  probeEofGraceMs: RetentionNumber,
 })
 /** Native volatile fields; Loader validates before publishing an atomic live update. */
 const NativeConfig = z.object({
   agents: AgentsSchema.default({}).volatile(),
   toolApprovalDefault: z.union(['auto', 'ask']).default('auto').volatile(),
+  activityJournalRetentionDays: RetentionNumber.volatile(),
+  activityJournalKeepRevisionsPerActivity: RetentionNumber.volatile(),
+  activityJournalMaintenanceIntervalMs: RetentionNumber.volatile(),
+  activityJournalPruneBatchSize: RetentionNumber.volatile(),
+  probeCacheTtlMs: RetentionNumber.volatile(),
+  probeAutoRefresh: z.boolean().volatile(),
+  probeEofGraceMs: RetentionNumber.volatile(),
 })
 // Business validation belongs to Loader, not to a serialized browser callback.
 // Keep the native schema/prototype intact so forms can rehydrate its plain JSON.

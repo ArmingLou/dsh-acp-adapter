@@ -6,10 +6,11 @@
  * prompt gate (`turnAgentFor`) accepts the selection. `listModels`
  * is a probe: spawn the agent, read the `model` config option, tear down：
  * capability-aware session cleanup first — close then delete when advertised);
- * the result (success OR failure) is cached by config hash with a TTL (ok 10min /
- * error 30s, agent-config.ts `acpProbeFresh`). Failed automatic refreshes keep
- * the last verified catalog for the same config without hiding the failure
- * from health. The panel refreshes via {@link AcpStubAdapter.invalidateProbe}.
+ * the result (success OR failure) is cached by config hash with a TTL (ok 24h
+ * default / error 30s exponential backoff, agent-config.ts `acpProbeFresh`).
+ * Failed refreshes keep the last verified catalog for the same config without
+ * hiding the failure from health. The panel refreshes via
+ * {@link AcpStubAdapter.refreshProbe}; invalidateProbe is only a full cache drop.
  *
  * The adapter owns no registration: ./installed-profile-registry.ts registers/replaces routes and
  * directory entries. This module is deliberately free of cordis imports so the
@@ -33,7 +34,18 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type * as acp from '@agentclientprotocol/sdk'
-import { acpProbeConfigKey, acpProbeFresh } from '../../domain/session/agent-config.ts'
+import { ACP_PROBE_CACHE_OK_TTL_MS, acpProbeConfigKey, acpProbeFresh } from '../../domain/session/agent-config.ts'
+import {
+  ACP_PROBE_PRIORITY_BACKGROUND,
+  ACP_PROBE_PRIORITY_FOREGROUND,
+  ProbeCoordinator,
+} from './probe-coordinator.ts'
+import {
+  ProbeCacheStore,
+  defaultProbeCachePath,
+  type AcpProbeDiskEntry,
+  type ProbeCacheStoreLike,
+} from './probe-cache-store.ts'
 import type { AcpStubAgentConfig } from '../../domain/session/agent-config.ts'
 import { effectiveRuntimeOf } from '../../contract/agent-config.ts'
 import { modelProbeOptions } from '../../domain/session/agent-compatibility.ts'
@@ -60,6 +72,9 @@ import { redactSecretText } from '../../domain/observability/redaction.ts'
 // probe 缓存键的真源下沉到 domain/session/agent-config.ts（remote/创建门
 // 消费）；本 re-export 保持稳定的 composition import 路径。
 export { acpProbeConfigKey }
+
+/** 探测会话专属优雅关闭预算：stdin EOF 后等待 1.8s 再 SIGTERM；正常会话默认预算不变（500ms）。 */
+export const ACP_PROBE_EOF_GRACE_MS = 1_800
 
 /**
  * Probe runtime preparation：为健康探测准备临时 cwd 和清理回调；正式会话
@@ -94,6 +109,13 @@ export interface AcpProbeRuntimePreparation {
 /** Probe runtime preparer：返回临时运行目录和清理回调。 */
 export type AcpProbeRuntimePreparer = (input: AcpProbeRuntimePreparationInput) => Promise<AcpProbeRuntimePreparation>
 
+/** 可由插件配置热更新的探测参数；未提供的字段回退到构造时固定选项/默认值。 */
+export interface AcpDynamicProbeSettings {
+  readonly probeCacheTtlMs?: number | undefined
+  readonly probeAutoRefresh?: boolean | undefined
+  readonly probeEofGraceMs?: number | undefined
+}
+
 export interface AcpStubAdapterOptions {
   /**
    * Current agent configs keyed by FULL route id (`acp-<id>`). Read on every
@@ -102,6 +124,22 @@ export interface AcpStubAdapterOptions {
   agents: () => ReadonlyMap<string, AcpStubAgentConfig>
   /** Connection knobs forwarded to every probe (tests shorten the teardown ladder). */
   probeOptions?: AcpProbeOptions
+  /** 探测专属 stdin EOF 等待窗口（默认 {@link ACP_PROBE_EOF_GRACE_MS}）；不改正常会话 500ms 默认。 */
+  probeEofGraceMs?: number
+  /** 探测目录磁盘缓存路径；`false` 禁用磁盘缓存（仅内存）；缺省 `$DSH_HOME/cache/dsh-acp-adapter/probe-cache.json`。 */
+  probeCacheFile?: string | false
+  /** 测试注入的磁盘缓存实现（优先于 probeCacheFile）。 */
+  probeCacheStore?: ProbeCacheStoreLike
+  /** 成功探测目录 TTL（毫秒，默认 24h）。 */
+  probeCacheTtlMs?: number
+  /** 过期目录后台自动刷新（默认 true：stale-while-revalidate 先返回旧目录并后台串行探测；显式 false 才彻底关闭自动刷新）。 */
+  probeAutoRefresh?: boolean
+  /** 动态探测设置（组合根接入 volatile 插件配置；优先级高于构造字段）。 */
+  probeSettings?: () => AcpDynamicProbeSettings
+  /** 全局探测协调器（默认全局并发 1 的实例）。 */
+  probeCoordinator?: ProbeCoordinator
+  /** 时钟注入（测试用）。 */
+  now?: () => number
   /**
    * 加载期解析的 subprocess seam：probe 的 spawn 经它走宿主服务。
    * `{ok:false}`（宿主无 subprocess 服务/未接线）时 probe 以 spawn-failure
@@ -127,6 +165,10 @@ export interface AcpProbeCacheEntry {
   readonly key: string
   /** `Date.now()` at write; the health endpoint displays it. */
   readonly at: number
+  /** True when hydrated from the startup disk cache (no automatic refresh at boot). */
+  readonly fromDisk?: boolean
+  /** 连续失败次数（仅 error 条目，用于指数退避）。 */
+  readonly attempts?: number
   readonly result:
     | {
         readonly kind: 'ok'
@@ -371,13 +413,98 @@ export class AcpStubAdapter extends LlmAdapter {
   private readonly probeOptions: AcpProbeOptions
   private readonly cache = new Map<string, AcpProbeCacheEntry>()
   private readonly lastGoodCatalog = new Map<string, AcpVerifiedModelCatalog>()
-  /** In-flight probes, so concurrent catalog builds share one spawn per route. */
-  private readonly inflight = new Map<string, { key: string; promise: Promise<readonly LlmModelInfo[]> }>()
+  private readonly coordinator: ProbeCoordinator
+  private readonly probeCacheStore: ProbeCacheStoreLike | undefined
+  private readonly now: () => number
+  private readonly pendingBackgroundProbes = new Set<string>()
+  private diskLoaded = false
 
   constructor(options: AcpStubAdapterOptions) {
     super()
     this.options = options
     this.probeOptions = options.probeOptions ?? {}
+    this.coordinator = options.probeCoordinator ?? new ProbeCoordinator(1)
+    this.now = options.now ?? ((): number => Date.now())
+    const warn =
+      options.onWarn ??
+      ((message: string): void => {
+        process.stderr.write(`dsh-acp: ${message}\n`)
+      })
+    this.probeCacheStore =
+      options.probeCacheStore ??
+      (options.probeCacheFile === false
+        ? undefined
+        : new ProbeCacheStore(options.probeCacheFile ?? defaultProbeCachePath(), warn))
+    // 构造即同步恢复磁盘快照，保证重启后 probeSnapshot/configOptions 在首次
+    // listModels 之前也可用；重复调用由 diskLoaded 幂等保护。
+    this.loadDiskCacheOnce()
+  }
+
+  private currentProbeTtlMs(): number {
+    return this.options.probeSettings?.().probeCacheTtlMs ?? this.options.probeCacheTtlMs ?? acpProbeTtlDefault()
+  }
+
+  private currentProbeAutoRefresh(): boolean {
+    return this.options.probeSettings?.().probeAutoRefresh ?? this.options.probeAutoRefresh ?? true
+  }
+
+  private currentProbeEofGraceMs(): number {
+    return (
+      this.probeOptions.eofGraceMs ??
+      this.options.probeSettings?.().probeEofGraceMs ??
+      this.options.probeEofGraceMs ??
+      ACP_PROBE_EOF_GRACE_MS
+    )
+  }
+
+  private loadDiskCacheOnce(): void {
+    if (this.diskLoaded) return
+    this.diskLoaded = true
+    const store = this.probeCacheStore
+    if (store === undefined) return
+    let entries: Record<string, AcpProbeDiskEntry>
+    try {
+      entries = store.load()
+    } catch {
+      return
+    }
+    for (const [provider, entry] of Object.entries(entries)) {
+      if (this.cache.has(provider)) continue
+      this.cache.set(provider, { key: entry.key, at: entry.at, result: entry.result, fromDisk: true })
+      this.lastGoodCatalog.set(provider, {
+        key: entry.key,
+        models: entry.result.models,
+        configOptions: entry.result.configOptions,
+        ...(entry.result.modelConfigOptions === undefined
+          ? {}
+          : { modelConfigOptions: entry.result.modelConfigOptions }),
+      })
+    }
+  }
+
+  private persistProbeSuccess(provider: string, entry: AcpProbeCacheEntry): void {
+    const store = this.probeCacheStore
+    if (store === undefined || entry.result.kind !== 'ok') return
+    try {
+      const diskEntry: AcpProbeDiskEntry = { key: entry.key, at: entry.at, result: entry.result }
+      if (typeof store.upsert === 'function') {
+        // 共享磁盘 store：重新 load 后合并写，避免多 adapter 并发写入覆盖。
+        store.upsert(provider, diskEntry)
+      } else {
+        const entries = store.load()
+        entries[provider] = diskEntry
+        store.save(entries)
+      }
+    } catch (error: unknown) {
+      const warn =
+        this.options.onWarn ??
+        ((message: string): void => {
+          process.stderr.write(`dsh-acp: ${message}\n`)
+        })
+      warn(
+        `dsh-acp probe cache persist failed (${error instanceof Error ? error.message : String(error)}); continuing in-memory`,
+      )
+    }
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -393,24 +520,76 @@ export class AcpStubAdapter extends LlmAdapter {
       throw LlmError.fromFailure({ message: `ACP provider "${provider}" is no longer configured; refresh the model catalog`, code: 'ACP_UNKNOWN_PROVIDER' }, )
     }
     const key = acpProbeConfigKey(config)
+    this.loadDiskCacheOnce()
     const cached = this.cache.get(provider)
-    // 新鲜度集中判定（agent-config.ts acpProbeFresh）：key 相等且未过期
-    // （ok 10min / error 30s TTL）才算命中；过期条目按 miss 重 probe。
-    if (cached !== undefined && acpProbeFresh(cached, key, Date.now())) {
-      if (cached.result.kind === 'ok') return cached.result.models
-      const catalog = this.lastGoodCatalog.get(provider)
-      if (catalog?.key === key) return catalog.models
-      throw cached.result.error
+    const catalog = this.lastGoodCatalog.get(provider)
+    const matchingCatalog = catalog?.key === key ? catalog : undefined
+    const fresh =
+      cached !== undefined && acpProbeFresh(cached, key, this.now(), this.currentProbeTtlMs())
+    // fresh 命中：key 相等且未过期（ok 24h / error 指数退避）。
+    if (cached !== undefined && cached.key === key) {
+      if (cached.result.kind === 'ok') {
+        // stale-while-revalidate：先返回旧目录；TTL 过期后默认在后台串行重探
+        //（全局 coordinator 队列，优先级低于前台；失败条目按 attempts 指数退避，
+        // 所以不会每 10 分钟/每次 listModels 都建探测会话）。
+        if (!fresh && this.currentProbeAutoRefresh()) this.scheduleBackgroundProbe(provider, config, key)
+        return cached.result.models
+      }
+      if (fresh) {
+        if (matchingCatalog !== undefined) return matchingCatalog.models
+        throw cached.result.error
+      }
+      if (matchingCatalog !== undefined) {
+        if (this.currentProbeAutoRefresh()) this.scheduleBackgroundProbe(provider, config, key)
+        return matchingCatalog.models
+      }
+    } else if (matchingCatalog !== undefined) {
+      return matchingCatalog.models
     }
-    const pending = this.inflight.get(provider)
-    if (pending !== undefined && pending.key === key) return await pending.promise
-    const promise = this.probeAndCache(provider, config, key)
-    this.inflight.set(provider, { key, promise })
-    try {
-      return await promise
-    } finally {
-      if (this.inflight.get(provider)?.promise === promise) this.inflight.delete(provider)
+    return await this.scheduleProbe(provider, config, key, ACP_PROBE_PRIORITY_FOREGROUND)
+  }
+
+  /** 后台刷新延迟到下一轮事件循环并经全局 coordinator 串行/去重，避免启动或轮询突发。 */
+  private scheduleBackgroundProbe(provider: string, config: AcpStubAgentConfig, key: string): void {
+    const id = `${provider}:${key}`
+    if (this.pendingBackgroundProbes.has(id)) return
+    this.pendingBackgroundProbes.add(id)
+    const timer = setTimeout(() => {
+      this.pendingBackgroundProbes.delete(id)
+      void this.scheduleProbe(provider, config, key, ACP_PROBE_PRIORITY_BACKGROUND).catch(() => undefined)
+    }, 0)
+    timer.unref?.()
+  }
+
+  private scheduleProbe(
+    provider: string,
+    config: AcpStubAgentConfig,
+    key: string,
+    priority: number,
+    force = false,
+  ): Promise<readonly LlmModelInfo[]> {
+    return this.coordinator.run(
+      `${provider}:${key}`,
+      priority,
+      () => this.probeAndCache(provider, config, key),
+      force,
+    )
+  }
+
+  /**
+   * 显式刷新：前台强制新探测（force 绕过 single-flight，同 key 已有旧在飞任务
+   * 也能真正重探）。不先删内存/磁盘旧条目：只有探测成功才替换缓存；失败时
+   * 内存记录 error 快照但磁盘仍保留上次已验证目录，避免崩溃/重启后丢失目录。
+   */
+  async refreshProbe(provider: string): Promise<readonly LlmModelInfo[]> {
+    const config = this.options.agents().get(provider)
+    if (config === undefined) {
+      throw LlmError.fromFailure(
+        { message: `ACP provider "${provider}" is no longer configured; refresh the model catalog`, code: 'ACP_UNKNOWN_PROVIDER' },
+      )
     }
+    const key = acpProbeConfigKey(config)
+    return await this.scheduleProbe(provider, config, key, ACP_PROBE_PRIORITY_FOREGROUND, true)
   }
 
   /**
@@ -428,14 +607,25 @@ export class AcpStubAdapter extends LlmAdapter {
     if (provider === undefined) {
       this.cache.clear()
       this.lastGoodCatalog.clear()
+      try {
+        this.probeCacheStore?.clear()
+      } catch {
+        /* cache cleanup is best effort */
+      }
       return
     }
     this.cache.delete(provider)
     this.lastGoodCatalog.delete(provider)
+    try {
+      this.probeCacheStore?.remove(provider)
+    } catch {
+      /* cache cleanup is best effort */
+    }
   }
 
   /** Last cached probe outcome for the health endpoint; undefined when never probed. */
   probeSnapshot(provider: string): AcpProbeCacheEntry | undefined {
+    this.loadDiskCacheOnce()
     return this.cache.get(provider)
   }
 
@@ -459,6 +649,7 @@ export class AcpStubAdapter extends LlmAdapter {
   }
 
   private currentCatalog(provider: string): AcpVerifiedModelCatalog | undefined {
+    this.loadDiskCacheOnce()
     const config = this.options.agents().get(provider)
     const catalog = this.lastGoodCatalog.get(provider)
     return config !== undefined && catalog?.key === acpProbeConfigKey(config) ? catalog : undefined
@@ -503,21 +694,18 @@ export class AcpStubAdapter extends LlmAdapter {
             },
         // 边界：disposable run 目录同时作 session/new 落点（options.cwd 提供则
         // probe 不自删——由 finally 的 preparation.cleanup 删除）。
-        preparation?.cwd === undefined
-          ? {
-              ...this.probeOptions,
-              ...modelDiscovery,
-            }
-          : {
-              ...this.probeOptions,
-              cwd: preparation.cwd,
-              ...modelDiscovery,
-            },
+        // 探测专属优雅关闭预算（默认 1.8s）不改变正常会话的 500ms 默认拆除预算。
+        {
+          eofGraceMs: this.currentProbeEofGraceMs(),
+          ...this.probeOptions,
+          ...(preparation?.cwd === undefined ? {} : { cwd: preparation.cwd }),
+          ...modelDiscovery,
+        },
       )
       const models = probeModels(provider, probe.configOptions)
       const entry = {
         key,
-        at: Date.now(),
+        at: this.now(),
         result: {
           kind: 'ok',
           models,
@@ -556,12 +744,16 @@ export class AcpStubAdapter extends LlmAdapter {
           ? {}
           : { modelConfigOptions: entry.result.modelConfigOptions }),
       })
+      this.persistProbeSuccess(provider, entry)
       return models
     } catch (error: unknown) {
       const failure = acpProbeFailure(error, config)
+      const previous = this.cache.get(provider)
+      const attempts = (previous?.key === key ? (previous.attempts ?? 0) : 0) + 1
       this.cache.set(provider, {
         key,
-        at: Date.now(),
+        at: this.now(),
+        attempts,
         result: { kind: 'error', failureKind: failure.kind, error: failure.error, probePhase: failure.phase },
       })
       const catalog = this.lastGoodCatalog.get(provider)
@@ -594,4 +786,8 @@ export class AcpStubAdapter extends LlmAdapter {
       }
     }
   }
+}
+
+function acpProbeTtlDefault(): number {
+  return ACP_PROBE_CACHE_OK_TTL_MS
 }

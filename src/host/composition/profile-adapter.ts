@@ -24,7 +24,12 @@ import type {
   UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import { AcpStubAdapter, reasoningInfoFromConfigOptions } from './llm-stub.ts'
+import type { AcpDynamicProbeSettings } from './llm-stub.ts'
+import { defaultProbeCachePath } from './probe-cache-store.ts'
+import type { ProbeCacheStoreLike } from './probe-cache-store.ts'
 import type { AcpProbeCacheEntry } from './llm-stub.ts'
+import type { ProbeCoordinator } from './probe-coordinator.ts'
+import type { AcpProbeOptions } from '../../protocol/v1/types.ts'
 import type { AcpStubAgentConfig } from '../../domain/session/agent-config.ts'
 import type { SubprocessSeamResolution } from '../../runtime/process/subprocess.ts'
 import {
@@ -246,14 +251,26 @@ function isLatestForkCut(
  * that shortcut asks the subprocess host to tombstone PATH and makes a CLI
  * appear healthy in Remote health while failing when its model list opens.
  */
-function createNativeProfileProbe(
+export interface NativeProfileProbeRuntimeOptions {
+  readonly probeOptions?: AcpProbeOptions
+  readonly probeCoordinator?: ProbeCoordinator
+  readonly probeCacheStore?: ProbeCacheStoreLike
+  readonly probeSettings?: () => AcpDynamicProbeSettings
+}
+
+export function createNativeProfileProbe(
   profileId: string,
   subprocess: SubprocessSeamResolution,
   config: AcpStubAgentConfig,
+  runtime: NativeProfileProbeRuntimeOptions = {},
 ): AcpStubAdapter {
   return new AcpStubAdapter({
     agents: () => new Map([[`acp-${profileId}`, config]]),
     subprocess,
+    ...(runtime.probeCacheStore === undefined ? { probeCacheFile: defaultProbeCachePath() } : { probeCacheStore: runtime.probeCacheStore }),
+    ...(runtime.probeCoordinator === undefined ? {} : { probeCoordinator: runtime.probeCoordinator }),
+    ...(runtime.probeOptions === undefined ? {} : { probeOptions: runtime.probeOptions }),
+    ...(runtime.probeSettings === undefined ? {} : { probeSettings: runtime.probeSettings }),
     prepareProbe: async ({ config: probeConfig, argv }) => {
       const env = await acpLaunchEnvironment({ config: probeConfig })
       const plan = buildAcpSpawnPlan({
@@ -625,6 +642,7 @@ interface ProfileGeneration {
     listModels(provider: string): Promise<readonly LlmModelInfo[]>
     probeSnapshot?(provider: string): AcpProbeCacheEntry | undefined
     invalidateProbe?(provider: string): void
+    refreshProbe?(provider: string): Promise<readonly LlmModelInfo[]>
     configOptions?(provider: string): readonly acp.SessionConfigOption[] | undefined
     configOptionsForModel?(provider: string, model: string): readonly acp.SessionConfigOption[] | undefined
   }
@@ -1070,6 +1088,15 @@ export class AcpProfileAdapter extends LlmAdapter {
 
   invalidateProbe(routeId: string): void {
     this.currentProbeGeneration()?.probe.invalidateProbe?.(routeId)
+  }
+
+  async refreshProbe(routeId: string): Promise<readonly LlmModelInfo[]> {
+    const generation = this.currentProbeGeneration()
+    if (generation === undefined)
+      throw LlmError.fromFailure({ message: `ACP profile "${this.profileId}" is no longer configured`, code: 'ACP_UNKNOWN_PROFILE' })
+    if (generation.probe.refreshProbe !== undefined) return await generation.probe.refreshProbe(routeId)
+    generation.probe.invalidateProbe?.(routeId)
+    return await generation.probe.listModels(routeId)
   }
 
   override async resolveModel(provider: string, model: string, _signal?: AbortSignal): Promise<LlmResolvedModelInfo> {

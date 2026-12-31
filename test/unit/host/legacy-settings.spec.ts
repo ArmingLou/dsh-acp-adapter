@@ -27,12 +27,53 @@ it('reads both sides of the native import rename without rewriting the old confi
   }
 })
 
+it('imports legacy retention and probe settings only when the current profile lacks them', async () => {
+  const { readLegacyAcpSettings } = await import('../../../src/host/composition/legacy-settings.ts')
+  const { Config } = await import('../../../src/host/composition/config.ts')
+  const home = await mkdtemp(join(tmpdir(), 'acp-settings-retention-'))
+  try {
+    await writeFile(
+      join(home, 'settings.yaml'),
+      'dsh-acp:\n  agents:\n    codex:\n      name: Codex\n      command: codex-acp\n  activityJournalRetentionDays: 14\n  activityJournalKeepRevisionsPerActivity: 5\n  probeCacheTtlMs: 60000\n  probeAutoRefresh: true\n  probeEofGraceMs: 1200\n',
+    )
+    const parsed = await readLegacyAcpSettings(home)
+    expect(parsed).toMatchObject({
+      activityJournalRetentionDays: 14,
+      activityJournalKeepRevisionsPerActivity: 5,
+      probeCacheTtlMs: 60000,
+      probeAutoRefresh: true,
+      probeEofGraceMs: 1200,
+    })
+    expect(() =>
+      Config['~standard'].validate({ agents: {}, probeAutoRefresh: 'yes' }),
+    ).toThrow(TypeError)
+    expect(() => Config['~standard'].validate({ agents: {}, probeCacheTtlMs: -1 })).toThrow(TypeError)
+    const configured = Config({ agents: {}, probeCacheTtlMs: 0, probeAutoRefresh: false, probeEofGraceMs: 0 })
+    expect(configured.probeCacheTtlMs?.get()).toBe(0)
+    expect(configured.probeAutoRefresh?.get()).toBe(false)
+    expect(configured.probeEofGraceMs?.get()).toBe(0)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 it('publishes a rehydratable form while keeping host-only Agent validation', async () => {
   const { default: z } = await import('@deepseek-ai/schemastery')
   const { Config } = await import('../../../src/host/composition/config.ts')
   const schema = new z(JSON.parse(JSON.stringify(Config.toJSON())))
   delete schema.dict!.agents!.meta.volatile
   delete schema.dict!.toolApprovalDefault!.meta.volatile
+  for (const key of [
+    'activityJournalRetentionDays',
+    'activityJournalKeepRevisionsPerActivity',
+    'activityJournalMaintenanceIntervalMs',
+    'activityJournalPruneBatchSize',
+    'probeCacheTtlMs',
+    'probeAutoRefresh',
+    'probeEofGraceMs',
+  ]) {
+    delete schema.dict![key]!.meta.volatile
+  }
   const value = { agents: { codex: { name: 'Codex', command: 'codex-acp', args: [], env: {} } } }
   expect(schema({ ...value, searchableModelPicker: true })).toEqual({
     ...value,
@@ -80,13 +121,15 @@ it('imports once per installed profile and respects an explicit empty Agent map'
     } as never)
   try {
     const legacyText =
-      'dsh-acp:\n  agents:\n    codex:\n      name: Codex\n      command: codex-acp\n      env:\n        FAKE_TEST_TOKEN: preserved\n'
+      'dsh-acp:\n  agents:\n    codex:\n      name: Codex\n      command: codex-acp\n      env:\n        FAKE_TEST_TOKEN: preserved\n  probeCacheTtlMs: 1234\n  activityJournalRetentionDays: 15\n'
     await writeFile(join(home, 'settings.yaml'), legacyText)
     start('first')
     await vi.waitFor(async () => expect(await readdir(join(home, 'dsh-acp/settings-imports'))).toHaveLength(1))
     expect(current).toEqual({
       searchableModelPicker: true,
       agents: { codex: { name: 'Codex', command: 'codex-acp', args: [], env: { FAKE_TEST_TOKEN: 'preserved' } } },
+      probeCacheTtlMs: 1234,
+      activityJournalRetentionDays: 15,
     })
     expect(await readFile(join(home, 'settings.yaml'), 'utf8')).toBe(legacyText)
     current = {}
@@ -95,11 +138,16 @@ it('imports once per installed profile and respects an explicit empty Agent map'
     start('first')
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(edit).not.toHaveBeenCalled()
-    current = { agents: {}, unrelated: 'retain' }
+    current = { agents: {}, unrelated: 'retain', probeCacheTtlMs: 999, activityJournalRetentionDays: 7 }
     disposed()
     start('second')
     await vi.waitFor(async () => expect(await readdir(join(home, 'dsh-acp/settings-imports'))).toHaveLength(2))
-    expect(current).toEqual({ agents: {}, unrelated: 'retain' })
+    expect(current).toEqual({
+      agents: {},
+      unrelated: 'retain',
+      probeCacheTtlMs: 999,
+      activityJournalRetentionDays: 7,
+    })
     expect(errors).not.toHaveBeenCalled()
   } finally {
     disposed()

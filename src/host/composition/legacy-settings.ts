@@ -49,8 +49,24 @@ export function installLegacySettingsImport(ctx: Context): void {
         if (disposed || legacy === undefined) return
         await child.configEditor.edit(entry, (current) => {
           if (disposed) throw new Error('ACP settings import cancelled during plugin disposal')
-          // An explicit map (including an empty one) belongs to the current profile.
-          return Object.hasOwn(current, 'agents') ? current : { ...current, agents: legacy.agents }
+          // An explicit map (including an empty one) belongs to the current profile;
+          // 保留策略与探测配置等可选键仅在当前 profile 未显式设置时从旧配置补齐。
+          const next: Record<string, unknown> = Object.hasOwn(current, 'agents')
+            ? { ...current }
+            : { ...current, agents: legacy.agents }
+          const optionalKeys = [
+            'activityJournalRetentionDays',
+            'activityJournalKeepRevisionsPerActivity',
+            'activityJournalMaintenanceIntervalMs',
+            'activityJournalPruneBatchSize',
+            'probeCacheTtlMs',
+            'probeAutoRefresh',
+            'probeEofGraceMs',
+          ] as const
+          for (const key of optionalKeys) {
+            if (legacy[key] !== undefined && !Object.hasOwn(next, key)) next[key] = legacy[key]
+          }
+          return next
         })
         await mkdir(directory, { recursive: true })
         // The marker contains no configuration or credentials. A failed write is retried;

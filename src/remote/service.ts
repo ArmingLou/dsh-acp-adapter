@@ -190,14 +190,17 @@ function healthyRecoveryView(sessionId: string): AcpRecoveryView {
 
 /**
  * Probe-cache face the health method uses
- * （`AcpStubAdapter.probeSnapshot/invalidateProbe/listModels` 结构面；ok 分支的
- * authMethods 现在随缓存保留、过线前收窄）。`listModels` 是「重新检查」
- * （收尾）的重探触发器：失败同样落缓存（缓存的错误即失败事实），调用方
- * catch 后读新快照。
+ * （`AcpStubAdapter.probeSnapshot/invalidateProbe/refreshProbe/listModels` 结构面；
+ * ok 分支的 authMethods 随缓存保留、过线前收窄）。「重新检查」优先调用
+ * `refreshProbe` 做一次前台重探（失败条目落缓存但不清除 lastGoodCatalog，
+ * 模型选择器仍可即时使用上次已验证目录）；旧 fake 未提供时退回
+ * invalidateProbe + listModels。
  */
 export interface AcpProbeCacheLike {
   probeSnapshot(routeId: string): AcpProbeSnapshotLike | undefined
   invalidateProbe(routeId: string): void
+  /** 触发一次显式前台重探；成功覆盖缓存，失败保留已验证目录供即时 UI 使用。 */
+  refreshProbe?(routeId: string): Promise<unknown>
   /** 触发一次重探（结果落缓存）；reject = 探测失败（失败条目已落缓存）。 */
   listModels(routeId: string): Promise<unknown>
 }
@@ -206,8 +209,9 @@ export interface AcpProbeCacheLike {
  * llm-stub 探针缓存条目的结构面（key 配置哈希 + at 时间戳 + 成功/失败分支；
  * SDK 原值，出栈前收窄）。设置页只接受 key 与当前配置的
  * `acpProbeConfigKey` 相等的最后一次明确结果；这里不套模型目录缓存 TTL，
- * 避免把“上次检查成功”在 10 分钟后错误降成“从未探测”。模型目录仍由
- * llm-stub 的 `acpProbeFresh` 执行 ok 10min / error 30s 的运行时缓存策略。
+ * 避免把“上次检查成功”在 24 小时后错误降成“从未探测”。模型目录仍由
+ * llm-stub 的 `acpProbeFresh` 执行 ok 24h（可配置）/ error 30s 起指数退避
+ * （默认 TTL 过期后 stale-while-revalidate 后台刷新，显式 refreshProbe 强制重探）的运行时缓存策略。
  * ok 分支的 cleanup/capabilityHash 是
  * 新增——旧条目（或测试夹具）缺席时 health 行如实归 null。
  */
@@ -1018,11 +1022,23 @@ export class AcpRemoteService extends TypertRemoteService {
           }
         }
         if (recheck && (targetAgentId === undefined || targetAgentId === id)) {
-          // 「重新检查」强制丢弃 probe cache 并重探（条文的接线路径）；重探
-          // 失败不抛出——失败条目落缓存，下方照常按新鲜度产出 unavailable 行。
+          // 「重新检查」走显式前台刷新：失败条目落缓存但保留 lastGoodCatalog，
+          // 不把模型选择器可用目录清空；旧 fake 未实现 refreshProbe 时兼容退回。
           const routeId = acpRouteId(id)
-          probeCache.invalidateProbe(routeId)
-          await probeCache.listModels(routeId).catch(() => undefined)
+          const warnRecheckFailure = (error: unknown): void => {
+            const detail = error instanceof Error ? error.message : String(error)
+            try {
+              this.ctx.logger?.warn?.(`dsh-acp: health recheck probe failed for "${routeId}": ${detail}`)
+            } catch {
+              /* logging must not turn a cached error snapshot into a health failure */
+            }
+          }
+          if (typeof probeCache.refreshProbe === 'function') {
+            await probeCache.refreshProbe(routeId).catch(warnRecheckFailure)
+          } else {
+            probeCache.invalidateProbe(routeId)
+            await probeCache.listModels(routeId).catch(warnRecheckFailure)
+          }
         }
         const snapshot = probeCache.probeSnapshot(acpRouteId(id))
         // Health is a last-explicit-check view, not the model catalogue's

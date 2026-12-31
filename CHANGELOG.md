@@ -4,6 +4,28 @@
 
 User-facing changes and upgrade notes. See [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for publication dates, exact installation instructions, and checksums. Historical entries were reconstructed from tag diffs; npm packages were not republished.
 
+## 0.2.1-rc.2.10
+
+### 中文
+
+- 探测目录缓存：新增磁盘缓存 `$DSH_HOME/cache/dsh-acp-adapter/probe-cache.json`（0600、原子写、白名单字段），adapter 构造即同步恢复，重启后 `probeSnapshot`/`configOptions` 可立即读取；成功目录 TTL 默认 24 小时，失败条目 30s 起指数退避（上限 1h）。
+- 探测调度：组合根注入进程级共享 `ProbeCoordinator`（全局并发上限 1）与共享 `ProbeCacheStore`（合并写），新增插件配置 `probeCacheTtlMs`、`probeAutoRefresh`（默认 true：TTL 过期后延迟经全局队列后台串行重探，失败指数退避；显式 false 关闭）、`probeEofGraceMs`；显式「重新检查」改走 `refreshProbe` 前台强制重探（绕过 single-flight），成功后才替换内存/磁盘缓存，失败时保留上次已验证目录供即时 UI 使用。
+- Activity Journal 与外部子代理修复队列：新增 `external_subagent_repair_queue` 与 `sidecar_meta` 表；旧库历史 running 外部投影行在启动后由有界后台回填自动入队（20 条/批、事件循环让批间 yield、可配置关闭/批大小/行上限与游标续跑），无需手工脚本；修复摘要按批让出事件循环，队列关闭时取消维护任务。
+- 保留策略与在线维护：默认保留 30 天、每个 activity 保留最近 20 个 revision、维护间隔 6 小时、批量 500；`keepRevisions=0` 仅保留最新 revision，`retentionDays=0` 禁用清理；在线 prune 增加 in-flight guard、短 busy 重试，dispose 先取消并等待当前维护 Promise 再关库。
+- 维护脚本 `scripts/maintain-activity-journal.mjs`：默认路径 `$DSH_HOME/dsh-acp/sidecar.sqlite`（支持 `--dsh-home`），备份集中到 `$DSH_HOME/backups`；所有改库分支（`--apply` / `--backfill-repair-queue`）强制显式意图、先备份、`integrity_check`、目标表存在校验与停服/锁检查；`--dry-run` 与改库参数互斥；统一 `--keep-revisions 0` 语义并以 `--keep-days 0` 禁用清理；修正跨 session 统计与整数校验。
+- 插件配置 `legacy-settings` 导入会补齐当前 profile 未显式设置的保留/探测可选键。
+- 破坏性/升级注意点：升级后需重启 dsh；探测缓存文件首次启动自动生成，删除该文件只会让首次目录探测重新执行；旧库启动后的后台回填会短暂增加 SQLite 读写，若启动维护任务关闭（`activityJournalMaintenanceIntervalMs=0`）不影响手动开始/修复；维护脚本改库前必须先停止 dsh，备份按旧库可直接恢复。
+
+### English
+
+- Probe catalog cache: adds the on-disk cache `$DSH_HOME/cache/dsh-acp-adapter/probe-cache.json` (0600, atomic writes, whitelisted fields) loaded synchronously at adapter construction, so `probeSnapshot`/`configOptions` work immediately after restart; successful catalogs default to a 24-hour TTL and failures back off exponentially from 30s up to 1h.
+- Probe scheduling: the composition root injects one process-wide `ProbeCoordinator` (global concurrency 1) and shared `ProbeCacheStore` (merged writes), plus optional plugin settings `probeCacheTtlMs`, `probeAutoRefresh` (default true: expired entries trigger a deferred background serial probe with exponential backoff; set false to disable) and `probeEofGraceMs`; explicit “re-check” now calls foreground `refreshProbe` with forced re-probe (bypassing single-flight), replacing memory/disk cache only after success and retaining the last verified catalog for instant UI use on failure.
+- Activity Journal and external subagent repair queue: adds `external_subagent_repair_queue` and `sidecar_meta`; historical running external projections from old databases are enqueued automatically by a bounded background backfill after startup (20 rows/batch with event-loop yields, configurable disable/batch/row cap and resumable cursor) without running the maintenance script; repair yields between bounded batches and maintenance tasks are cancelled on sidecar close.
+- Retention and online maintenance: defaults remain 30 days, 20 revisions per activity, a 6-hour interval and batch size 500; `keepRevisions=0` keeps only the latest revision and `retentionDays=0` disables pruning; online prune gains an in-flight guard and short busy retries, and dispose cancels/awaits the active maintenance promise before closing SQLite.
+- Maintenance script `scripts/maintain-activity-journal.mjs`: defaults to `$DSH_HOME/dsh-acp/sidecar.sqlite` (with `--dsh-home`) and stores backups under `$DSH_HOME/backups`; every mutating branch (`--apply` / `--backfill-repair-queue`) requires explicit intent, takes a backup first, runs `integrity_check`, verifies the target table exists and checks for a running dsh or SQLite lock; `--dry-run` conflicts with mutating flags; `--keep-revisions 0` matches the online rule and `--keep-days 0` disables pruning; fixes cross-session stats and integer validation.
+- Legacy settings import now fills missing retention/probe optional keys when the current profile has not set them explicitly.
+- Breaking/upgrade notes: restart dsh after upgrading; the probe cache file is generated on first use (deleting it only forces the next catalog probe); the startup backfill briefly adds SQLite work on old databases; the maintenance script requires dsh to be stopped before mutating the database, and backups are restorable directly.
+
 ## 0.2.1-rc.2.9
 
 ### 中文

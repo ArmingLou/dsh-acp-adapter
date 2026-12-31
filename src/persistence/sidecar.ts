@@ -159,6 +159,18 @@ export const ACP_SIDECAR_AUDIT_QUEUE_LIMIT = 1024 as const
 export const ACP_ACTIVITY_PRESENTATION_MAX = 2_048 as const
 export const ACP_ACTIVITY_RAW_MAX = 16_384 as const
 export const ACP_ACTIVITY_REF_MAX = 512 as const
+/** Activity journal retention defaults (online maintenance; 0 disables). */
+export const ACP_ACTIVITY_RETENTION_DEFAULT_DAYS = 30
+export const ACP_ACTIVITY_RETENTION_DEFAULT_KEEP_REVISIONS = 20
+export const ACP_ACTIVITY_RETENTION_DEFAULT_INTERVAL_MS = 6 * 60 * 60_000
+export const ACP_ACTIVITY_RETENTION_DEFAULT_BATCH_SIZE = 500
+export const ACP_EXTERNAL_SUBAGENT_ANCHOR = 'external-subagent-record'
+/** Durable marker for the one-time background repair-queue upgrade backfill. */
+export const ACP_REPAIR_QUEUE_BACKFILL_META_KEY = 'external_subagent_repair_queue_backfill_v1'
+/** Bounded rows scanned per background backfill batch (<=20 rows, yield between batches). */
+export const ACP_REPAIR_QUEUE_BACKFILL_BATCH_SIZE = 20
+/** Event-loop time slice before yielding during maintenance/backfill work. */
+export const ACP_MAINTENANCE_TIME_SLICE_MS = 10
 
 /** Durable provider dispatch state. A committed `dispatch-uncertain` row is
  * intentionally visible after a host crash; a later request must not silently
@@ -206,6 +218,12 @@ export interface AcpActivityRecord {
   readonly rawDetail?: string
   readonly rawDetailRef?: string
 }
+export interface AcpActivityPruneStats {
+  scanned: number
+  deleted: number
+  batches: number
+}
+
 export type AcpActivityInput = Omit<AcpActivityRecord, 'activitySeq' | 'revisionSeq'> & {
   readonly activitySeq?: number
   readonly revisionSeq?: number
@@ -619,6 +637,17 @@ export interface AcpSidecar {
   listProjectedSubagentIds(): Promise<readonly string[]>
   /** Durable projection rows used to converge an interrupted two-store commit. */
   listProjectedSubagentActivities(): Promise<readonly AcpActivityRecord[]>
+  /** Queue-only projection rows (running external subagent staging records). */
+  listRepairQueueActivities(): Promise<readonly AcpActivityRecord[]>
+  /** Prune expired non-latest activity revisions in committed batches (0 disables). */
+  pruneActivityJournal(options?: {
+    readonly now?: number
+    readonly retentionDays?: number
+    readonly keepRevisions?: number
+    readonly batchSize?: number
+  }): Promise<AcpActivityPruneStats>
+  /** Rebuild the external-subagent repair queue from historical running projections. */
+  backfillExternalSubagentRepairQueue(): Promise<number>
   /** Subscribe to committed revisions. The returned disposer is idempotent. */
   subscribeActivity(sessionId: SessionId, filter: AcpActivityFilter, subscriber: AcpActivitySubscriber): () => void
   /**
@@ -701,6 +730,20 @@ export interface AcpSidecarOptions {
   readonly warn?: ((message: string) => void) | undefined
   /** 非审批审计队列上限（默认 {@link ACP_SIDECAR_AUDIT_QUEUE_LIMIT}；测试注入小队列）。 */
   readonly queueLimit?: number | undefined
+  /** Activity journal retention window in days (default 30; 0 disables pruning). */
+  readonly activityJournalRetentionDays?: number | undefined
+  /** Keep the newest K revisions per activity (default 20; 0 keeps only the latest revision). */
+  readonly activityJournalKeepRevisionsPerActivity?: number | undefined
+  /** Online maintenance interval in ms (default 6h; 0 disables the timer). */
+  readonly activityJournalMaintenanceIntervalMs?: number | undefined
+  /** Rows scanned/deleted per prune batch (default 500). */
+  readonly activityJournalPruneBatchSize?: number | undefined
+  /** Background one-time repair-queue backfill for pre-queue databases (default true). */
+  readonly externalRepairQueueBackfill?: boolean | undefined
+  /** Rows scanned per background backfill batch (default 20). */
+  readonly externalRepairQueueBackfillBatchSize?: number | undefined
+  /** Optional cap on rows scanned by the background backfill (default unlimited). */
+  readonly externalRepairQueueBackfillMaxRows?: number | undefined
 }
 
 /**
@@ -753,6 +796,15 @@ function toRecoveryState(raw: unknown): AcpRecoveryState | undefined {
   )
     return undefined
   return raw as unknown as AcpRecoveryState
+}
+
+function isBusySqliteError(error: unknown): boolean {
+  const message = errorMessage(error)
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(message)
+}
+
+function maintenanceDelay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function errorMessage(error: unknown): string {
@@ -980,6 +1032,17 @@ CREATE INDEX IF NOT EXISTS activity_session_id_revision_desc
   ON activity_journal(dsh_session_id, activity_id, revision_seq DESC);
 CREATE INDEX IF NOT EXISTS activity_session_anchor_id_revision_desc
   ON activity_journal(dsh_session_id, prompt_anchor_message_id, activity_id, revision_seq DESC);
+CREATE TABLE IF NOT EXISTS external_subagent_repair_queue (
+  dsh_session_id TEXT NOT NULL,
+  activity_id TEXT NOT NULL,
+  enqueued_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (dsh_session_id, activity_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS sidecar_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
 `
 
 const ACTIVITY_JOURNAL_CURRENT_SCHEMA = `CREATE TABLE activity_journal (
@@ -1095,6 +1158,22 @@ class SidecarStore implements AcpSidecar {
   private readonly now: () => number
   private readonly warn: (message: string) => void
   private readonly queueLimit: number
+  private readonly retentionDays: number
+  private readonly keepRevisions: number
+  private readonly maintenanceIntervalMs: number
+  private readonly pruneBatchSize: number
+  private readonly repairQueueBackfillEnabled: boolean
+  private readonly repairQueueBackfillBatchSize: number
+  private readonly repairQueueBackfillMaxRows: number
+  private maintenanceTimer: ReturnType<typeof setInterval> | undefined
+  private maintenanceAbort = new AbortController()
+  private pruneTask: Promise<AcpActivityPruneStats> | undefined
+  private backfillAbort = new AbortController()
+  private backfillTask: Promise<void> | undefined
+  private backfillRetryTimer: ReturnType<typeof setTimeout> | undefined
+  private backfillAttempts = 0
+  private disposed = false
+  private closing: Promise<void> | undefined
   /** 懒开库（读路径不建库；首个写/显式 flush 需要落库时才建）。 */
   private db: DatabaseSync | undefined
   private stmtInsert: StatementSync | undefined
@@ -1120,6 +1199,8 @@ class SidecarStore implements AcpSidecar {
   private stmtActivityList: StatementSync | undefined
   private stmtActivityPage: StatementSync | undefined
   private stmtActivityHead: StatementSync | undefined
+  private stmtRepairQueueUpsert: StatementSync | undefined
+  private stmtRepairQueueDelete: StatementSync | undefined
   private stmtGetRecoveryState: StatementSync | undefined
   private stmtUpsertRecoveryState: StatementSync | undefined
   private stmtGetMemberModelSelection: StatementSync | undefined
@@ -1142,6 +1223,19 @@ class SidecarStore implements AcpSidecar {
     this.now = options.now ?? ((): number => Date.now())
     this.warn = options.warn ?? ((): void => undefined)
     this.queueLimit = options.queueLimit ?? ACP_SIDECAR_AUDIT_QUEUE_LIMIT
+    this.retentionDays = options.activityJournalRetentionDays ?? ACP_ACTIVITY_RETENTION_DEFAULT_DAYS
+    this.keepRevisions = options.activityJournalKeepRevisionsPerActivity ?? ACP_ACTIVITY_RETENTION_DEFAULT_KEEP_REVISIONS
+    this.maintenanceIntervalMs = options.activityJournalMaintenanceIntervalMs ?? ACP_ACTIVITY_RETENTION_DEFAULT_INTERVAL_MS
+    this.pruneBatchSize = options.activityJournalPruneBatchSize ?? ACP_ACTIVITY_RETENTION_DEFAULT_BATCH_SIZE
+    this.repairQueueBackfillEnabled = options.externalRepairQueueBackfill ?? true
+    const backfillBatchSize = options.externalRepairQueueBackfillBatchSize ?? ACP_REPAIR_QUEUE_BACKFILL_BATCH_SIZE
+    if (!Number.isSafeInteger(backfillBatchSize) || backfillBatchSize < 1)
+      throw new TypeError('dsh-acp sidecar: repair queue backfill batch size must be a positive integer')
+    this.repairQueueBackfillBatchSize = Math.min(backfillBatchSize, ACP_REPAIR_QUEUE_BACKFILL_BATCH_SIZE)
+    const maxRows = options.externalRepairQueueBackfillMaxRows ?? Number.MAX_SAFE_INTEGER
+    if (!Number.isSafeInteger(maxRows) || maxRows < 1)
+      throw new TypeError('dsh-acp sidecar: repair queue backfill row cap must be a positive integer')
+    this.repairQueueBackfillMaxRows = maxRows
   }
 
   private get dbPath(): string {
@@ -1282,6 +1376,10 @@ class SidecarStore implements AcpSidecar {
     }
     if (db === undefined) throw new Error(`dsh-acp sidecar: failed to open ${this.dbPath}`)
     this.db = db
+    this.disposed = false
+    this.maintenanceAbort = new AbortController()
+    this.backfillAbort = new AbortController()
+    this.startActivityMaintenance()
     this.stmtInsert = db.prepare(
       'INSERT INTO audit (record_id, dsh_session_id, seq, time, kind, acp_provider_id, acp_session_id, dedupe_key, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     )
@@ -1327,6 +1425,12 @@ class SidecarStore implements AcpSidecar {
     this.stmtActivityHead = db.prepare(
       'SELECT COALESCE(MAX(revision_seq), 0) AS head FROM activity_journal WHERE dsh_session_id = ?',
     )
+    this.stmtRepairQueueUpsert = db.prepare(
+      'INSERT INTO external_subagent_repair_queue (dsh_session_id, activity_id, enqueued_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(dsh_session_id, activity_id) DO UPDATE SET updated_at = excluded.updated_at',
+    )
+    this.stmtRepairQueueDelete = db.prepare(
+      'DELETE FROM external_subagent_repair_queue WHERE dsh_session_id = ? AND activity_id = ?',
+    )
     this.stmtGetRecoveryState = db.prepare('SELECT * FROM recovery_states WHERE dsh_session_id = ?')
     this.stmtUpsertRecoveryState = db.prepare(
       'INSERT INTO recovery_states (dsh_session_id, time, last_attempt_at, last_user_action, payload) VALUES (?, ?, ?, ?, ?) ON CONFLICT(dsh_session_id) DO UPDATE SET time = excluded.time, last_attempt_at = excluded.last_attempt_at, last_user_action = excluded.last_user_action, payload = excluded.payload',
@@ -1343,6 +1447,7 @@ class SidecarStore implements AcpSidecar {
       this.warn(`dsh-acp sidecar: failed to chmod 0600 on ${this.dbPath} (${errorMessage(error)})`)
     }
     this.chmodWalFiles()
+    this.scheduleRepairQueueBackfill()
     return db
   }
 
@@ -1914,6 +2019,7 @@ class SidecarStore implements AcpSidecar {
           current.contentIndex ?? null,
           display === undefined ? null : JSON.stringify(display),
         )
+        this.syncRepairQueue(record)
         db.exec('COMMIT')
         const { display: _previousDisplay, ...previous } = current
         const committed = {
@@ -1957,6 +2063,7 @@ class SidecarStore implements AcpSidecar {
         record.contentIndex ?? null,
         display === undefined ? null : JSON.stringify(display),
       )
+      this.syncRepairQueue(record)
       db.exec('COMMIT')
       const committed = {
         ...(display === undefined ? {} : { display }),
@@ -2106,6 +2213,60 @@ class SidecarStore implements AcpSidecar {
     return rows.map(rowToActivity).filter((row): row is AcpActivityRecord => row !== undefined)
   }
 
+  async listRepairQueueActivities(): Promise<readonly AcpActivityRecord[]> {
+    if (this.disposed) return []
+    const opened = this.openIfExists()
+    if (opened === undefined) return []
+    const pendingBackfill = this.backfillTask
+    if (pendingBackfill !== undefined) {
+      try {
+        await pendingBackfill
+      } catch (error: unknown) {
+        if (!/ACP_MAINTENANCE_ABORTED/.test(errorMessage(error)) && !this.disposed)
+          this.warn(`dsh-acp sidecar: repair queue backfill failed (${errorMessage(error)})`)
+      }
+    }
+    if (this.disposed) return []
+    const db = this.openIfExists()
+    if (db === undefined) return []
+    this.drainQueue()
+    const queued = db
+      .prepare(
+        'SELECT dsh_session_id, activity_id FROM external_subagent_repair_queue ORDER BY dsh_session_id ASC, activity_id ASC',
+      )
+      .all() as Array<{ dsh_session_id?: unknown; activity_id?: unknown }>
+    if (queued.length === 0) return []
+    const latest = db.prepare(
+      'SELECT * FROM activity_journal WHERE dsh_session_id = ? AND activity_id = ? ORDER BY revision_seq DESC LIMIT 1',
+    )
+    const records: AcpActivityRecord[] = []
+    for (const key of queued) {
+      if (typeof key.dsh_session_id !== 'string' || typeof key.activity_id !== 'string') continue
+      const row = latest.get(key.dsh_session_id, key.activity_id) as ActivityRow | undefined
+      if (row === undefined) continue
+      if (row.prompt_anchor_message_id !== ACP_EXTERNAL_SUBAGENT_ANCHOR) continue
+      const record = rowToActivity(row)
+      if (record !== undefined) records.push(record)
+    }
+    records.sort((left, right) =>
+      left.dshSessionId === right.dshSessionId
+        ? left.activitySeq - right.activitySeq
+        : left.dshSessionId < right.dshSessionId
+          ? -1
+          : 1,
+    )
+    return records
+  }
+
+  private syncRepairQueue(record: AcpActivityInput): void {
+    if (record.promptAnchorMessageId !== ACP_EXTERNAL_SUBAGENT_ANCHOR) return
+    if (record.status === 'running') {
+      this.stmtRepairQueueUpsert?.run(record.dshSessionId, record.activityId, record.time, record.time)
+    } else {
+      this.stmtRepairQueueDelete?.run(record.dshSessionId, record.activityId)
+    }
+  }
+
   subscribeActivity(sessionId: SessionId, filter: AcpActivityFilter, subscriber: AcpActivitySubscriber): () => void {
     assertSafeSessionId(sessionId)
     validateActivityFilter(filter)
@@ -2181,6 +2342,355 @@ class SidecarStore implements AcpSidecar {
       .get(...params)
   }
 
+  private async retryBusy<T>(operation: () => T, signal?: AbortSignal): Promise<T> {
+    let attempt = 0
+    for (;;) {
+      if (signal?.aborted) throw new Error('ACP_MAINTENANCE_ABORTED')
+      try {
+        return operation()
+      } catch (error: unknown) {
+        if (!isBusySqliteError(error) || attempt >= 4 || signal?.aborted) throw error
+        attempt += 1
+        await maintenanceDelay(25 * attempt)
+      }
+    }
+  }
+
+  private startActivityMaintenance(): void {
+    if (this.maintenanceTimer !== undefined) return
+    if (!Number.isFinite(this.maintenanceIntervalMs) || this.maintenanceIntervalMs <= 0) return
+    const timer = setInterval(() => {
+      if (this.disposed) return
+      void this.pruneActivityJournal().catch((error: unknown) => {
+        this.warn(`dsh-acp sidecar: activity journal maintenance failed (${errorMessage(error)})`)
+      })
+    }, this.maintenanceIntervalMs)
+    timer.unref?.()
+    this.maintenanceTimer = timer
+  }
+
+  private scheduleRepairQueueBackfill(): void {
+    if (!this.repairQueueBackfillEnabled || this.backfillTask !== undefined || this.disposed) return
+    const db = this.db
+    if (db === undefined) return
+    const marker = db
+      .prepare('SELECT 1 AS present FROM sidecar_meta WHERE key = ?')
+      .get(ACP_REPAIR_QUEUE_BACKFILL_META_KEY)
+    if (marker !== undefined) return
+    this.backfillAttempts += 1
+    const task = this.runRepairQueueBackfill()
+    this.backfillTask = task
+    const clear = (): void => {
+      if (this.backfillTask === task) this.backfillTask = undefined
+    }
+    void task.then(clear, (error: unknown) => {
+      clear()
+      if (this.disposed || /ACP_MAINTENANCE_ABORTED/.test(errorMessage(error))) return
+      this.warn(
+        `dsh-acp sidecar: repair queue backfill failed (attempt ${String(this.backfillAttempts)}; ${errorMessage(error)})`,
+      )
+      if (this.backfillAttempts >= 3 || this.backfillRetryTimer !== undefined) return
+      const delayMs = 250 * this.backfillAttempts
+      this.backfillRetryTimer = setTimeout(() => {
+        this.backfillRetryTimer = undefined
+        this.scheduleRepairQueueBackfill()
+      }, delayMs)
+      this.backfillRetryTimer.unref?.()
+    })
+  }
+
+  private async runRepairQueueBackfill(): Promise<void> {
+    // Defer the first scan off the startup stack: opening the database stays fast.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const signal = this.backfillAbort.signal
+    if (this.disposed || signal.aborted) return
+    const db = this.db
+    if (db === undefined) return
+    const cursorKey = `${ACP_REPAIR_QUEUE_BACKFILL_META_KEY}:cursor`
+    const readMeta = db.prepare('SELECT value FROM sidecar_meta WHERE key = ?')
+    const writeMeta = db.prepare(
+      'INSERT INTO sidecar_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    )
+    const cursorRow = readMeta.get(cursorKey) as { value?: unknown } | undefined
+    let cursor = typeof cursorRow?.value === 'string' ? Number.parseInt(cursorRow.value, 10) : 0
+    if (!Number.isSafeInteger(cursor) || cursor < 0) cursor = 0
+    const maxRow = (await this.retryBusy(
+      () => db.prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM activity_journal').get(),
+      signal,
+    )) as { max_rowid?: number | bigint } | undefined
+    const maxRowId = Number(maxRow?.max_rowid ?? 0)
+    const batchSize = this.repairQueueBackfillBatchSize
+    const latest = new Map<
+      string,
+      { dshSessionId: string; activityId: string; revisionSeq: number; time: number; status: string }
+    >()
+    let scanned = 0
+    let capReached = false
+    for (;;) {
+      if (this.disposed || signal.aborted) return
+      if (cursor >= maxRowId) break
+      if (scanned >= this.repairQueueBackfillMaxRows) {
+        capReached = true
+        break
+      }
+      const limit = Math.min(batchSize, this.repairQueueBackfillMaxRows - scanned)
+      if (limit < 1) {
+        capReached = true
+        break
+      }
+      let chunk: Array<Record<string, unknown>>
+      try {
+        chunk = db
+          .prepare(
+            'SELECT rowid AS row_id, dsh_session_id, activity_id, revision_seq, time, status FROM activity_journal WHERE prompt_anchor_message_id = ? AND rowid > ? AND rowid <= ? ORDER BY rowid ASC LIMIT ?',
+          )
+          .all(ACP_EXTERNAL_SUBAGENT_ANCHOR, cursor, maxRowId, limit) as Array<Record<string, unknown>>
+      } catch (error: unknown) {
+        if (!isBusySqliteError(error)) throw error
+        await maintenanceDelay(25)
+        continue
+      }
+      if (chunk.length === 0) break
+      for (const row of chunk) {
+        const rowId = Number(row['row_id'])
+        if (Number.isSafeInteger(rowId) && rowId > cursor) cursor = rowId
+        if (
+          typeof row['dsh_session_id'] !== 'string' ||
+          typeof row['activity_id'] !== 'string' ||
+          typeof row['revision_seq'] !== 'number' ||
+          typeof row['time'] !== 'number' ||
+          typeof row['status'] !== 'string'
+        )
+          continue
+        const key = `${row['dsh_session_id']}\u0000${row['activity_id']}`
+        const previous = latest.get(key)
+        if (previous === undefined || row['revision_seq'] >= previous.revisionSeq)
+          latest.set(key, {
+            dshSessionId: row['dsh_session_id'],
+            activityId: row['activity_id'],
+            revisionSeq: row['revision_seq'],
+            time: row['time'],
+            status: row['status'],
+          })
+      }
+      scanned += chunk.length
+      // Always yield between bounded batches; time slicing stays well below 10ms.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    if (this.disposed || signal.aborted) return
+    const latestRecord = db.prepare(
+      'SELECT status, prompt_anchor_message_id FROM activity_journal WHERE dsh_session_id = ? AND activity_id = ? ORDER BY revision_seq DESC LIMIT 1',
+    )
+    const insertQueue = db.prepare(
+      'INSERT INTO external_subagent_repair_queue (dsh_session_id, activity_id, enqueued_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(dsh_session_id, activity_id) DO UPDATE SET updated_at = excluded.updated_at',
+    )
+    const deleteQueue = db.prepare(
+      'DELETE FROM external_subagent_repair_queue WHERE dsh_session_id = ? AND activity_id = ?',
+    )
+    await this.retryBusy(() => {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        for (const candidate of latest.values()) {
+          const current = latestRecord.get(candidate.dshSessionId, candidate.activityId) as
+            | { status?: unknown; prompt_anchor_message_id?: unknown }
+            | undefined
+          if (
+            current?.status === 'running' &&
+            current.prompt_anchor_message_id === ACP_EXTERNAL_SUBAGENT_ANCHOR
+          ) {
+            const time = Number.isFinite(candidate.time) ? candidate.time : this.now()
+            insertQueue.run(candidate.dshSessionId, candidate.activityId, time, time)
+          } else {
+            deleteQueue.run(candidate.dshSessionId, candidate.activityId)
+          }
+        }
+        if (capReached) {
+          writeMeta.run(cursorKey, String(cursor))
+        } else {
+          writeMeta.run(ACP_REPAIR_QUEUE_BACKFILL_META_KEY, String(Date.now()))
+          writeMeta.run(cursorKey, String(maxRowId))
+        }
+        db.exec('COMMIT')
+      } catch (error: unknown) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* preserve original */
+        }
+        throw error
+      }
+    }, signal)
+  }
+
+  /**
+   * Delete only non-latest revisions older than the retention window whose
+   * per-activity revision rank exceeds `keepRevisions`. Batches are committed
+   * separately with an event-loop yield between batches; online path never
+   * runs VACUUM. Returns zeroed stats when disabled (days=0); keep=0 keeps only the latest revision.
+   */
+  async pruneActivityJournal(options?: {
+    readonly now?: number
+    readonly retentionDays?: number
+    readonly keepRevisions?: number
+    readonly batchSize?: number
+  }): Promise<AcpActivityPruneStats> {
+    const days = options?.retentionDays ?? this.retentionDays
+    const keep = options?.keepRevisions ?? this.keepRevisions
+    const batchSize = options?.batchSize ?? this.pruneBatchSize
+    const stats: AcpActivityPruneStats = { scanned: 0, deleted: 0, batches: 0 }
+    if (!Number.isFinite(days) || days <= 0) return stats
+    if (!Number.isFinite(keep) || keep < 0) return stats
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1)
+      throw new TypeError('dsh-acp activity prune batch size must be a positive integer')
+    if (this.disposed) return stats
+    if (this.pruneTask !== undefined) return await this.pruneTask
+    const task = this.runActivityPrune(stats, days, keep, batchSize, options?.now)
+    this.pruneTask = task
+    try {
+      return await task
+    } catch (error: unknown) {
+      if (/ACP_MAINTENANCE_ABORTED/.test(errorMessage(error))) return stats
+      throw error
+    } finally {
+      if (this.pruneTask === task) this.pruneTask = undefined
+    }
+  }
+
+  private async runActivityPrune(
+    stats: AcpActivityPruneStats,
+    days: number,
+    keep: number,
+    batchSize: number,
+    nowOption: number | undefined,
+  ): Promise<AcpActivityPruneStats> {
+    const db = this.openIfExists()
+    if (db === undefined) return stats
+    const signal = this.maintenanceAbort.signal
+    const now = nowOption ?? this.now()
+    const cutoff = now - days * 86_400_000
+    const maxRow = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM activity_journal').get() as
+      | { max_rowid?: number | bigint }
+      | undefined
+    const maxRowId = Number(maxRow?.max_rowid ?? 0)
+    if (maxRowId === 0) return stats
+    const scanChunk = db.prepare(
+      'SELECT rowid AS row_id, dsh_session_id, activity_id, revision_seq, time FROM activity_journal WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC LIMIT ?',
+    )
+    const rankThreshold = db.prepare(
+      'SELECT revision_seq FROM activity_journal WHERE dsh_session_id = ? AND activity_id = ? ORDER BY revision_seq DESC LIMIT 1 OFFSET ?',
+    )
+    const deleteRows = db.prepare('DELETE FROM activity_journal WHERE rowid = ?')
+    let cursor = 0
+    while (cursor < maxRowId) {
+      if (this.disposed || signal.aborted) break
+      const chunk = await this.retryBusy(() => scanChunk.all(cursor, maxRowId, batchSize) as Array<{
+        row_id?: unknown
+        dsh_session_id?: unknown
+        activity_id?: unknown
+        revision_seq?: unknown
+        time?: unknown
+      }>, signal)
+      if (chunk.length === 0) break
+      let nextCursor = cursor
+      const toDelete: number[] = []
+      for (const row of chunk) {
+        if (typeof row.row_id !== 'number' && typeof row.row_id !== 'bigint') continue
+        const rowId = Number(row.row_id)
+        if (rowId > nextCursor) nextCursor = rowId
+        if (typeof row.time !== 'number' || row.time >= cutoff) continue
+        if (typeof row.dsh_session_id !== 'string' || typeof row.activity_id !== 'string') continue
+        if (typeof row.revision_seq !== 'number') continue
+        const threshold = rankThreshold.get(row.dsh_session_id, row.activity_id, Math.max(0, keep - 1)) as
+          | { revision_seq?: unknown }
+          | undefined
+        if (typeof threshold?.revision_seq !== 'number') continue
+        if (row.revision_seq < threshold.revision_seq) toDelete.push(rowId)
+      }
+      stats.scanned += chunk.length
+      if (toDelete.length > 0) {
+        await this.retryBusy(() => {
+          db.exec('BEGIN IMMEDIATE')
+          try {
+            for (const rowId of toDelete) deleteRows.run(rowId)
+            db.exec('COMMIT')
+          } catch (error: unknown) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              /* preserve original */
+            }
+            throw error
+          }
+        }, signal)
+        stats.deleted += toDelete.length
+        stats.batches += 1
+      }
+      cursor = nextCursor
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    return stats
+  }
+
+  /**
+   * Rebuild external_subagent_repair_queue from the latest journal revisions
+   * (used once by offline maintenance scripts for pre-queue historical rows).
+   */
+  async backfillExternalSubagentRepairQueue(): Promise<number> {
+    const pendingBackfill = this.backfillTask
+    if (pendingBackfill !== undefined) await pendingBackfill.catch(() => undefined)
+    const db = this.openIfExists()
+    if (db === undefined) return 0
+    const result = await this.retryBusy(() => {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        db.exec('DELETE FROM external_subagent_repair_queue')
+        const rows = db
+          .prepare(
+            `SELECT dsh_session_id, activity_id, time FROM (
+              SELECT dsh_session_id, activity_id, time, status, prompt_anchor_message_id,
+                ROW_NUMBER() OVER (PARTITION BY dsh_session_id, activity_id ORDER BY revision_seq DESC) AS latest_row
+              FROM activity_journal
+            ) WHERE latest_row = 1 AND prompt_anchor_message_id = ? AND status = 'running'`,
+          )
+          .all(ACP_EXTERNAL_SUBAGENT_ANCHOR) as Array<{
+          dsh_session_id?: unknown
+          activity_id?: unknown
+          time?: unknown
+        }>
+        const insert = db.prepare(
+          'INSERT INTO external_subagent_repair_queue (dsh_session_id, activity_id, enqueued_at, updated_at) VALUES (?, ?, ?, ?)',
+        )
+        let count = 0
+        for (const row of rows) {
+          if (typeof row.dsh_session_id !== 'string' || typeof row.activity_id !== 'string') continue
+          const time = typeof row.time === 'number' ? row.time : this.now()
+          insert.run(row.dsh_session_id, row.activity_id, time, time)
+          count += 1
+        }
+        const cursorKey = `${ACP_REPAIR_QUEUE_BACKFILL_META_KEY}:cursor`
+        const maxRow = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM activity_journal').get() as
+          | { max_rowid?: number | bigint }
+          | undefined
+        db.prepare(
+          'INSERT INTO sidecar_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        ).run(ACP_REPAIR_QUEUE_BACKFILL_META_KEY, String(Date.now()))
+        db.prepare(
+          'INSERT INTO sidecar_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        ).run(cursorKey, String(Number(maxRow?.max_rowid ?? 0)))
+        db.exec('COMMIT')
+        return count
+      } catch (error: unknown) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* preserve original */
+        }
+        throw error
+      }
+    })
+    return result
+  }
+
   flush(): Promise<void> {
     try {
       this.drainQueue()
@@ -2192,7 +2702,27 @@ class SidecarStore implements AcpSidecar {
   }
 
   dispose(): Promise<void> {
-    try {
+    if (this.closing !== undefined) return this.closing
+    const closing = (async () => {
+      this.disposed = true
+      if (this.maintenanceTimer !== undefined) {
+        clearInterval(this.maintenanceTimer)
+        this.maintenanceTimer = undefined
+      }
+      this.maintenanceAbort.abort()
+      this.backfillAbort.abort()
+      if (this.backfillRetryTimer !== undefined) {
+        clearTimeout(this.backfillRetryTimer)
+        this.backfillRetryTimer = undefined
+      }
+      const tasks: Promise<unknown>[] = []
+      if (this.pruneTask !== undefined) tasks.push(this.pruneTask)
+      if (this.backfillTask !== undefined) tasks.push(this.backfillTask)
+      const settled = await Promise.allSettled(tasks)
+      for (const result of settled) {
+        if (result.status === 'rejected' && !/ACP_MAINTENANCE_ABORTED/.test(errorMessage(result.reason)))
+          this.warn(`dsh-acp sidecar: maintenance task failed during dispose (${errorMessage(result.reason)})`)
+      }
       this.activitySubscribers.clear()
       this.drainQueue()
       this.checkpoint('TRUNCATE')
@@ -2200,10 +2730,11 @@ class SidecarStore implements AcpSidecar {
         this.db.close()
         this.db = undefined
       }
-      return Promise.resolve()
-    } catch (error: unknown) {
-      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
-    }
+    })()
+    this.closing = closing
+    return closing.finally(() => {
+      if (this.closing === closing) this.closing = undefined
+    })
   }
 
   readLatestBinding(sessionId: SessionId): Promise<AcpBindingLookup | undefined> {
@@ -2915,7 +3446,7 @@ export function createAcpSidecar(options: AcpSidecarOptions): AcpSidecar {
  * host composition 的 `getCtxSlot`（slot 的 Context 增强声明住在
  * app-boot，本包不依赖它编译）。
  */
-export function installAcpSidecar(ctx: Context): AcpSidecar | undefined {
+export function installAcpSidecar(ctx: Context, options: Omit<AcpSidecarOptions, 'root' | 'warn'> = {}): AcpSidecar | undefined {
   const holder = ctx as Context & { get(name: string, strict?: boolean): unknown }
   if (typeof holder.get !== 'function') {
     ctx.logger.warn('dsh-acp: Context has no get() slot accessor; sidecar storage unavailable')
@@ -2931,6 +3462,7 @@ export function installAcpSidecar(ctx: Context): AcpSidecar | undefined {
   return createAcpSidecar({
     // 数据目录命名空间同 ACP_SETTINGS_NS：不随 npm 包名改（改名会丢下既有 sidecar）。
     root: dshHomePath('dsh-acp'),
+    ...options,
     warn: (message) => {
       ctx.logger.warn(message)
     },

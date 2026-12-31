@@ -1,5 +1,5 @@
 import { withSessionFacts } from '../../support/session-facts.ts'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { BlockAssembler, createUserMessage, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
@@ -118,6 +118,38 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     })
     await expect(adapter.listModels('acp-shared')).resolves.toEqual(models)
     expect(spawns).toBe(2)
+  })
+
+  it('forwards health recheck to one foreground refreshProbe on the profile probe', async () => {
+    const current = profile('refresh-agent')
+    const refreshProbe = vi.fn(async () => [])
+    const invalidateProbe = vi.fn()
+    const listModels = vi.fn(async () => [])
+    const adapter = new AcpProfileAdapter(
+      'shared',
+      () => current,
+      seam(),
+      () => undefined,
+      new Ledger(),
+      () => ({
+        listModels,
+        refreshProbe,
+        invalidateProbe,
+        probeSnapshot: () => undefined,
+      }),
+      undefined,
+      durableSidecar,
+    )
+    const service = new AcpRemoteService(new Context(), {
+      registry: { agents: () => new Map([['shared', current]]), probeCacheFor: () => adapter },
+      checkExecutable: async () => true,
+      queryVersion: async () => null,
+    })
+    await service.health({ recheck: true, agentId: 'shared' })
+    expect(refreshProbe).toHaveBeenCalledOnce()
+    expect(refreshProbe).toHaveBeenCalledWith('acp-shared')
+    expect(invalidateProbe).not.toHaveBeenCalled()
+    expect(listModels).not.toHaveBeenCalled()
   })
 
   it('forwards the V3 host system message while admitting only the current input', async () => {

@@ -376,10 +376,22 @@ function storedProjection(
   return { detail: value as unknown as ProjectedDetail, expected }
 }
 
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && signal.aborted
+}
+
 export interface ExternalProjectionRepairSummary {
   readonly committed: number
   readonly repaired: number
   readonly conflicted: number
+}
+
+/** 终态冲突（不可重试）与瞬时失败（保留 repair queue 供后续修复）的判据。 */
+function isTerminalProjectionFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /ACP_SUBAGENT_(?:PROJECTION_CONFLICT|PARENT_NOT_DURABLE|TRANSCRIPT_INVALID)|ACP_ACTIVITY_(?:IMMUTABLE|STATE|CORRUPT)/.test(
+    message,
+  )
 }
 
 /** Idempotent read-only transcript projection for evidence-complete external delegations. */
@@ -418,7 +430,7 @@ export class ExternalSubagentProjector {
   constructor(
     private readonly persistence: Pick<SessionPersistence, 'create' | 'open'>,
     private readonly sidecar: Pick<AcpSidecar, 'upsertActivity'> &
-      Partial<Pick<AcpSidecar, 'listProjectedSubagentActivities'>>,
+      Partial<Pick<AcpSidecar, 'listProjectedSubagentActivities' | 'listRepairQueueActivities'>>,
     private readonly sessionData: SessionDataService,
     private readonly publishChild?: (header: SessionHeader, label: string) => Promise<void>,
   ) {}
@@ -492,16 +504,26 @@ export class ExternalSubagentProjector {
   }
 
   /** Converge interrupted projection transactions after the persistence seam mounts. */
-  repairInterrupted(): Promise<ExternalProjectionRepairSummary> {
-    return this.run(() => this.repairAccepted())
+  repairInterrupted(signal?: AbortSignal): Promise<ExternalProjectionRepairSummary> {
+    return this.run(() => this.repairAccepted(signal))
   }
 
-  private async repairAccepted(): Promise<ExternalProjectionRepairSummary> {
-    const rows = (await this.sidecar.listProjectedSubagentActivities?.()) ?? []
+  private async repairAccepted(signal?: AbortSignal): Promise<ExternalProjectionRepairSummary> {
+    const rows =
+      (await (this.sidecar.listRepairQueueActivities !== undefined
+        ? this.sidecar.listRepairQueueActivities()
+        : this.sidecar.listProjectedSubagentActivities?.())) ?? []
     let committed = 0
     let repaired = 0
     let conflicted = 0
+    let processed = 0
+    const repairBatchLimit = 20
+    const repairTimeSliceMs = 10
+    let sliceStartedAt = Date.now()
     for (const row of rows) {
+      if (aborted(signal)) break
+      processed += 1
+      if (aborted(signal)) break
       const stored = storedProjection(this.sessionData, row)
       if (stored === undefined) {
         // Historical projections follow the host migration policy. Never
@@ -528,9 +550,18 @@ export class ExternalSubagentProjector {
         await this.setProjectionStatus(row, 'completed')
         committed += 1
         if (created) repaired += 1
-      } catch {
+      } catch (error: unknown) {
         conflicted += 1
-        await this.setProjectionStatus(row, 'failed').catch(() => undefined)
+        // 终态冲突落 failed 并由 sidecar 出队；publishChild/收尾等瞬时失败
+        // 保留 running 与队列条目，下次 repair 继续重试而不是丢失修复机会。
+        if (isTerminalProjectionFailure(error))
+          await this.setProjectionStatus(row, 'failed').catch(() => undefined)
+      }
+      if (aborted(signal)) break
+      if (processed % repairBatchLimit === 0 || Date.now() - sliceStartedAt >= repairTimeSliceMs) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        sliceStartedAt = Date.now()
+        if (aborted(signal)) break
       }
     }
     return { committed, repaired, conflicted }
@@ -577,7 +608,8 @@ export class ExternalSubagentProjector {
       await this.setProjectionStatus(staged, 'completed')
       return { childSessionId: id, created }
     } catch (error) {
-      await this.setProjectionStatus(staged, 'failed').catch(() => undefined)
+      if (isTerminalProjectionFailure(error))
+        await this.setProjectionStatus(staged, 'failed').catch(() => undefined)
       throw error
     }
   }

@@ -4,6 +4,7 @@
 import { resolveTerminalJobs } from './terminal-jobs.ts'
 import { resolveQwenTaskJobs } from './qwen-task-jobs.ts'
 import { Context } from '@deepseek-ai/cordis'
+import type { Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createDshToolBridge, createDshToolBridgeKey } from '../tools/bridge.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -19,7 +20,9 @@ import { acpProbeConfigKey } from './llm-stub.ts'
 import { installExternalAgentContext } from './external-agent-context.ts'
 import { externalAgentApproval } from './external-agent-approval.ts'
 import { externalAgentPermissionQuestions } from './external-agent-questions.ts'
-import { AcpProfileAdapter } from './profile-adapter.ts'
+import { AcpProfileAdapter, createNativeProfileProbe } from './profile-adapter.ts'
+import { ProbeCoordinator } from './probe-coordinator.ts'
+import { ProbeCacheStore, defaultProbeCachePath } from './probe-cache-store.ts'
 import { installWorkingDirectoryGuard } from './working-directory-guard.ts'
 import { installAcpForkTools } from './fork-tools.ts'
 import { profileLaunchIdentityHash } from '../../domain/session/launch-fingerprint.ts'
@@ -251,7 +254,25 @@ export function installInstalledProfileRegistry(
   const disposeExecutionProjection = () => executionProjection.then((handle) => handle.dispose())
   let disposed = false
   const log = createAcpLogger(ctx.logger)
-  const sidecar = installAcpSidecar(ctx)
+  const readConfigNumber = (field: Volatile<number> | number | undefined): number | undefined =>
+    typeof field === 'number' ? field : field?.get()
+  const readConfigBoolean = (field: Volatile<boolean> | boolean | undefined): boolean | undefined =>
+    typeof field === 'boolean' ? field : field?.get()
+  // 组合根唯一的进程级 probe 协调器与磁盘 store：跨 profile 共享全局并发上限 1，
+  // 共享 store 的 upsert 合并写避免多 adapter 同时探测互相覆盖缓存条目。
+  const probeCoordinator = new ProbeCoordinator(1)
+  const probeCacheStore = new ProbeCacheStore(defaultProbeCachePath(), (message) => log.warn(message))
+  const readProbeSettings = () => ({
+    probeCacheTtlMs: readConfigNumber(config.probeCacheTtlMs),
+    probeAutoRefresh: readConfigBoolean(config.probeAutoRefresh),
+    probeEofGraceMs: readConfigNumber(config.probeEofGraceMs),
+  })
+  const sidecar = installAcpSidecar(ctx, {
+    activityJournalRetentionDays: readConfigNumber(config.activityJournalRetentionDays),
+    activityJournalKeepRevisionsPerActivity: readConfigNumber(config.activityJournalKeepRevisionsPerActivity),
+    activityJournalMaintenanceIntervalMs: readConfigNumber(config.activityJournalMaintenanceIntervalMs),
+    activityJournalPruneBatchSize: readConfigNumber(config.activityJournalPruneBatchSize),
+  })
   if (sidecar !== undefined) installAcpBackendGuard(ctx, { sidecar })
   // The additive composition has no AgentLoop constructor to hand this seam
   // down. Resolve the host-owned service at the composition boundary instead;
@@ -265,6 +286,8 @@ export function installInstalledProfileRegistry(
       : undefined
   let externalSubagentProjector: ExternalSubagentProjector | undefined
   const projectionOwners = new Set<ExternalSubagentProjector>()
+  const postReadyRepairs: Array<() => void> = []
+  let readyResolved = false
   const persistenceFiber =
     sidecar === undefined
       ? undefined
@@ -296,31 +319,50 @@ export function installInstalledProfileRegistry(
           )
           projectionOwners.add(projector)
           externalSubagentProjector = projector
-          void projector
-            .repairInterrupted()
-            .then((summary) => {
-              if (summary.repaired > 0 || summary.conflicted > 0) {
-                log.info(
-                  `dsh-acp: external subagent projection recovery completed (repaired=${summary.repaired}, conflicted=${summary.conflicted})`,
-                  {
-                    operation: 'subagent-projection-repair',
-                    result: summary.conflicted > 0 ? 'conflict' : 'ok',
-                  },
+          const repairAbort = new AbortController()
+          let repairTask: Promise<void> | undefined
+          const startRepair = (): void => {
+            if (disposed || repairAbort.signal.aborted || repairTask !== undefined) return
+            repairTask = projector
+              .repairInterrupted(repairAbort.signal)
+              .then((summary) => {
+                if (summary.repaired > 0 || summary.conflicted > 0) {
+                  log.info(
+                    `dsh-acp: external subagent projection recovery completed (repaired=${summary.repaired}, conflicted=${summary.conflicted})`,
+                    {
+                      operation: 'subagent-projection-repair',
+                      result: summary.conflicted > 0 ? 'conflict' : 'ok',
+                    },
+                  )
+                }
+              })
+              .catch((error: unknown) => {
+                log.warn(
+                  `dsh-acp: external subagent projection recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+                  { operation: 'subagent-projection-repair', result: 'error' },
                 )
-              }
-            })
-            .catch((error: unknown) => {
-              log.warn(
-                `dsh-acp: external subagent projection recovery failed: ${error instanceof Error ? error.message : String(error)}`,
-                { operation: 'subagent-projection-repair', result: 'error' },
-              )
-            })
+              })
+          }
+          const scheduleRepair = (): void => {
+            if (disposed) return
+            // 启动关键路径先让出事件循环（ready 后再 setTimeout(0)），避免
+            // 修复扫描与宿主初始化同步争用 SQLite/事件循环。
+            const timer = setTimeout(() => {
+              startRepair()
+            }, 0)
+            timer.unref?.()
+          }
+          if (readyResolved) scheduleRepair()
+          else postReadyRepairs.push(scheduleRepair)
           childCtx.effect(function* () {
             // Keep the exact catalog fiber registered while accepted transactions finish.
             if (catalog !== undefined) yield catalog.dispose
             yield childCtx.effect(() => async () => {
               if (externalSubagentProjector === projector) externalSubagentProjector = undefined
-              await projector.close()
+              repairAbort.abort()
+              const closing = projector.close()
+              if (repairTask !== undefined) await repairTask
+              await closing
               projectionOwners.delete(projector)
             })
           }, 'dsh-acp: drain external subagent projector before catalog disposal')
@@ -701,7 +743,13 @@ export function installInstalledProfileRegistry(
             subprocess,
             (sessionId) => acpSessionView(ctx, sessionStore?.get(sessionId)),
             ledgerStore,
-            undefined,
+            (profile) =>
+              createNativeProfileProbe(id, subprocess, profile, {
+                ...(options.probeOptions === undefined ? {} : { probeOptions: options.probeOptions }),
+                probeCoordinator,
+                probeCacheStore,
+                probeSettings: readProbeSettings,
+              }),
             undefined,
             sidecar,
             attachments,
@@ -855,6 +903,14 @@ export function installInstalledProfileRegistry(
   }
   refreshConfig()
   ready.resolve()
+  readyResolved = true
+  const pendingRepairs = postReadyRepairs.splice(0)
+  if (pendingRepairs.length > 0) {
+    const timer = setTimeout(() => {
+      for (const schedule of pendingRepairs) schedule()
+    }, 0)
+    timer.unref?.()
+  }
   ctx.on('loader/volatile-update', refreshConfig)
 
   return {
