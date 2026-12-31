@@ -59,6 +59,8 @@ export function installLegacySettingsImport(ctx: Context): void {
             'activityJournalKeepRevisionsPerActivity',
             'activityJournalMaintenanceIntervalMs',
             'activityJournalPruneBatchSize',
+            'activityJournalExpireOldActivities',
+            'activityJournalInitialDelayMs',
             'probeCacheTtlMs',
             'probeAutoRefresh',
             'probeEofGraceMs',

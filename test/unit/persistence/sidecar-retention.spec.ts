@@ -118,7 +118,14 @@ describe('pruneActivityJournal', () => {
       )
     }
     const stats = await sidecar.pruneActivityJournal({ batchSize: 4 })
-    expect(stats).toEqual({ scanned: 25, deleted: 22, batches: 6 })
+    expect(stats).toEqual({
+      scanned: 25,
+      deleted: 22,
+      batches: 6,
+      expiredActivities: 0,
+      expiredSessions: 0,
+      trimmedRevisions: 22,
+    })
     const remaining = await sidecar.activityPage(SessionId('session-1'), 0, 100)
     expect(remaining.map((row) => row.presentation)).toEqual(['rev-23', 'rev-24', 'rev-25'])
     expect(remaining.map((row) => row.revisionSeq)).toEqual([23, 24, 25])
@@ -129,7 +136,7 @@ describe('pruneActivityJournal', () => {
 
   it('keep=0 仅保留每条活动的最新 revision', async () => {
     const now = 1_800_000_000_000
-    const sidecar = makeSidecar({ now: () => now })
+    const sidecar = makeSidecar({ now: () => now, activityJournalExpireOldActivities: false })
     for (let revision = 1; revision <= 5; revision += 1) {
       await sidecar.upsertActivity(
         activity({ activityId: 'a1', time: revision === 5 ? now - 60 * DAY : now - 40 * DAY, presentation: `rev-${revision}` }),
@@ -143,15 +150,25 @@ describe('pruneActivityJournal', () => {
 
   it('窗口内 revision 不删，即使 rank 超过 K；retentionDays=0 禁用', async () => {
     const now = 1_800_000_000_000
-    const sidecar = makeSidecar({ now: () => now })
+    const sidecar = makeSidecar({ now: () => now, activityJournalExpireOldActivities: false })
     for (let revision = 1; revision <= 5; revision += 1) {
       await sidecar.upsertActivity(activity({ activityId: 'a1', time: now, presentation: `rev-${revision}` }))
     }
-    expect(await sidecar.pruneActivityJournal({ keepRevisions: 2 })).toEqual({ scanned: 5, deleted: 0, batches: 0 })
+    expect(await sidecar.pruneActivityJournal({ keepRevisions: 2 })).toEqual({
+      scanned: 5,
+      deleted: 0,
+      batches: 0,
+      expiredActivities: 0,
+      expiredSessions: 0,
+      trimmedRevisions: 0,
+    })
     expect(await sidecar.pruneActivityJournal({ retentionDays: 0, keepRevisions: 0 })).toEqual({
       scanned: 0,
       deleted: 0,
       batches: 0,
+      expiredActivities: 0,
+      expiredSessions: 0,
+      trimmedRevisions: 0,
     })
     expect((await sidecar.activityPage(SessionId('session-1'), 0, 10)).length).toBe(5)
   })
@@ -160,7 +177,14 @@ describe('pruneActivityJournal', () => {
     const sidecar = makeSidecar()
     await expect(sidecar.pruneActivityJournal({ batchSize: 0 })).rejects.toThrow(TypeError)
     await expect(sidecar.pruneActivityJournal({ batchSize: 1.5 })).rejects.toThrow(TypeError)
-    expect(await sidecar.pruneActivityJournal()).toEqual({ scanned: 0, deleted: 0, batches: 0 })
+    expect(await sidecar.pruneActivityJournal()).toEqual({
+      scanned: 0,
+      deleted: 0,
+      batches: 0,
+      expiredActivities: 0,
+      expiredSessions: 0,
+      trimmedRevisions: 0,
+    })
   })
 })
 
@@ -173,6 +197,8 @@ describe('保留配置 schema', () => {
         activityJournalKeepRevisionsPerActivity: 20,
         activityJournalMaintenanceIntervalMs: 0,
         activityJournalPruneBatchSize: 500,
+        activityJournalExpireOldActivities: false,
+        activityJournalInitialDelayMs: 300000,
       }),
     ).toEqual({
       agents: {},
@@ -181,10 +207,18 @@ describe('保留配置 schema', () => {
       activityJournalKeepRevisionsPerActivity: 20,
       activityJournalMaintenanceIntervalMs: 0,
       activityJournalPruneBatchSize: 500,
+      activityJournalExpireOldActivities: false,
+      activityJournalInitialDelayMs: 300000,
     })
     expect(() => acpSettingsSchema({ activityJournalRetentionDays: -1 })).toThrow(TypeError)
     expect(() => acpSettingsSchema({ activityJournalKeepRevisionsPerActivity: 1.5 })).toThrow(TypeError)
     expect(() => acpSettingsSchema({ activityJournalPruneBatchSize: '500' })).toThrow(TypeError)
+    expect(() => acpSettingsSchema({ activityJournalInitialDelayMs: -1 })).toThrow(TypeError)
+    expect(() => acpSettingsSchema({ activityJournalInitialDelayMs: 1.5 })).toThrow(TypeError)
+    expect(() => acpSettingsSchema({ activityJournalMaintenanceIntervalMs: 2 ** 53 })).toThrow(TypeError)
+    expect(() => acpSettingsSchema({ activityJournalPruneBatchSize: Number.NaN })).toThrow(TypeError)
+    expect(() => acpSettingsSchema({ probeCacheTtlMs: 2 ** 53 })).toThrow(TypeError)
+    expect(() => acpSettingsSchema({ activityJournalExpireOldActivities: 'yes' })).toThrow(TypeError)
   })
 })
 
@@ -199,6 +233,7 @@ describe('sidecar 维护任务与关闭竞态', () => {
       now: () => now,
       activityJournalRetentionDays: 1,
       activityJournalKeepRevisionsPerActivity: 0,
+      activityJournalExpireOldActivities: false,
     })
     for (let revision = 1; revision <= 30; revision += 1) {
       await sidecar.upsertActivity(activity({ activityId: 'same', time: 1, revisionSeq: revision }))
@@ -207,7 +242,14 @@ describe('sidecar 维护任务与关闭竞态', () => {
       sidecar.pruneActivityJournal({ batchSize: 2 }),
       sidecar.pruneActivityJournal({ batchSize: 2 }),
     ])
-    expect(first).toEqual({ scanned: 30, deleted: 29, batches: 15 })
+    expect(first).toEqual({
+      scanned: 30,
+      deleted: 29,
+      batches: 15,
+      expiredActivities: 0,
+      expiredSessions: 0,
+      trimmedRevisions: 29,
+    })
     expect(second).toEqual(first)
     const remaining = await sidecar.activitySnapshot(SessionId('session-1'))
     expect(remaining).toHaveLength(1)
@@ -218,6 +260,7 @@ describe('sidecar 维护任务与关闭竞态', () => {
     const sidecar = makeSidecar({
       activityJournalRetentionDays: 1,
       activityJournalKeepRevisionsPerActivity: 0,
+      activityJournalExpireOldActivities: false,
     })
     for (let revision = 1; revision <= 40; revision += 1) {
       await sidecar.upsertActivity(activity({ activityId: 'same', time: 1, revisionSeq: revision }))
@@ -324,5 +367,238 @@ describe('sidecar 维护任务与关闭竞态', () => {
       expect(dbOf(sidecar)).toBeUndefined()
     }
     expect(warnings.filter((message) => message.includes('maintenance failed'))).toEqual([])
+  })
+})
+
+
+describe('整段 activity 过期', () => {
+  async function markBackfillComplete(sidecar: AcpSidecar): Promise<void> {
+    await sidecar.backfillExternalSubagentRepairQueue()
+  }
+  function journalActivity(overrides: Partial<AcpActivityInput> & Pick<AcpActivityInput, 'activityId' | 'time'>): AcpActivityInput {
+    return activity({
+      promptAnchorMessageId: 'turn-1',
+      status: 'completed',
+      kind: 'tool',
+      ...overrides,
+    })
+  }
+
+  it('删除整段过期 activity（即使 revision 数少于 K），保留近期与混合 session 活动', async () => {
+    const now = 1_800_000_000_000
+    const cutoff = now - 30 * DAY
+    const sidecar = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 30,
+      activityJournalKeepRevisionsPerActivity: 20,
+      externalRepairQueueBackfill: false,
+    })
+    for (let revision = 1; revision <= 3; revision += 1) {
+      await sidecar.upsertActivity(
+        journalActivity({ dshSessionId: SessionId('old-session'), ownerDshSessionId: SessionId('old-session'), activityId: 'old-a', time: now - 40 * DAY, presentation: `old-${revision}` }),
+      )
+    }
+    await sidecar.upsertActivity(
+      journalActivity({ dshSessionId: SessionId('old-session'), ownerDshSessionId: SessionId('old-session'), activityId: 'old-b', time: now - 31 * DAY }),
+    )
+    await sidecar.upsertActivity(journalActivity({ activityId: 'alive-a', time: now - DAY }))
+    await sidecar.upsertActivity(journalActivity({ activityId: 'alive-mixed', time: now - 45 * DAY }))
+    await sidecar.upsertActivity(journalActivity({ activityId: 'alive-mixed', time: now - 2 * DAY }))
+    await sidecar.upsertActivity(journalActivity({ activityId: 'boundary', time: cutoff }))
+    await sidecar.upsertActivity(journalActivity({ activityId: 'boundary', time: now - 50 * DAY }))
+    await markBackfillComplete(sidecar)
+    const stats = await sidecar.pruneActivityJournal({ batchSize: 1 })
+    expect(stats.expiredActivities).toBe(2)
+    expect(stats.expiredSessions).toBe(1)
+    expect(stats.deleted).toBe(4)
+    expect(stats.batches).toBeGreaterThanOrEqual(2)
+    expect(stats.trimmedRevisions).toBe(0)
+    const oldRows = await sidecar.activityPage(SessionId('old-session'), 0, 100)
+    expect(oldRows).toEqual([])
+    const alive = await sidecar.activitySnapshot(SessionId('session-1'))
+    expect(alive.map((row) => row.activityId).sort()).toEqual(['alive-a', 'alive-mixed', 'boundary'])
+  })
+
+  it('开关=false 回退旧 revision 裁剪行为，不删除整段 activity', async () => {
+    const now = 1_800_000_000_000
+    const sidecar = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 30,
+      activityJournalKeepRevisionsPerActivity: 2,
+      activityJournalExpireOldActivities: false,
+      externalRepairQueueBackfill: false,
+    })
+    for (let revision = 1; revision <= 3; revision += 1) {
+      await sidecar.upsertActivity(journalActivity({ activityId: 'old', time: now - 40 * DAY, presentation: `r${revision}` }))
+    }
+    const stats = await sidecar.pruneActivityJournal()
+    expect(stats).toMatchObject({ deleted: 1, expiredActivities: 0, expiredSessions: 0, trimmedRevisions: 1 })
+    expect((await sidecar.activityPage(SessionId('session-1'), 0, 10)).map((row) => row.revisionSeq)).toEqual([2, 3])
+  })
+
+  it('同事务二次校验防止候选收集后追加新 revision 的 activity 被误删', async () => {
+    const now = 1_800_000_000_000
+    const sidecar = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 30,
+      activityJournalKeepRevisionsPerActivity: 20,
+      externalRepairQueueBackfill: false,
+    })
+    for (let index = 0; index < 4; index += 1) {
+      await sidecar.upsertActivity(journalActivity({ activityId: `old-${String(index)}`, time: now - 40 * DAY }))
+    }
+    await markBackfillComplete(sidecar)
+    // batchSize=1 yields to setImmediate after the first batch commits. Inject a live
+    // revision into a still-surviving candidate at that exact gap, after candidates were
+    // collected and before its delete transaction runs.
+    let injectedActivityId: string | undefined
+    const realSetImmediate = globalThis.setImmediate
+    const globalWithSetImmediate = globalThis as unknown as { setImmediate: typeof setImmediate }
+    globalWithSetImmediate.setImmediate = ((callback: (...args: unknown[]) => void, ...args: unknown[]) => {
+      if (injectedActivityId === undefined) {
+        const db = new DatabaseSync(path.join(sidecar.root, ACP_SIDECAR_DB_FILENAME))
+        try {
+          const remaining = db
+            .prepare("SELECT DISTINCT activity_id FROM activity_journal WHERE activity_id LIKE 'old-%' ORDER BY activity_id")
+            .all() as Array<{ activity_id?: unknown }>
+          const candidate = remaining
+            .map((row) => row.activity_id)
+            .find((activityId): activityId is string => typeof activityId === 'string')
+          if (candidate === undefined) throw new Error('no surviving old activity to inject into')
+          injectedActivityId = candidate
+          void sidecar.upsertActivity(journalActivity({ activityId: candidate, time: now - DAY }))
+        } finally {
+          db.close()
+        }
+      }
+      return realSetImmediate(callback, ...args)
+    }) as typeof setImmediate
+    let stats
+    try {
+      stats = await sidecar.pruneActivityJournal({ batchSize: 1 })
+    } finally {
+      globalWithSetImmediate.setImmediate = realSetImmediate
+    }
+    expect(injectedActivityId).toBeDefined()
+    expect(stats.expiredActivities).toBe(3)
+    expect(stats.expiredSessions).toBe(1)
+    expect(stats.deleted).toBe(3)
+    const survivor = await sidecar.activitySnapshot(SessionId('session-1'))
+    expect(survivor.map((row) => row.activityId)).toEqual([injectedActivityId!])
+    expect(survivor.map((row) => row.revisionSeq)).toEqual([5])
+  })
+
+  it('repair queue 豁免整段过期；backfill 未完成时跳过整段过期保护 running 外部投影', async () => {
+    const now = 1_800_000_000_000
+    const sidecar = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 30,
+      activityJournalKeepRevisionsPerActivity: 20,
+      externalRepairQueueBackfill: false,
+    })
+    await sidecar.upsertActivity(activity({ activityId: 'external-running', time: now - 40 * DAY }))
+    await sidecar.upsertActivity(journalActivity({ activityId: 'ordinary-old', time: now - 40 * DAY }))
+    const skipped = await sidecar.pruneActivityJournal()
+    expect(skipped.expiredActivities).toBe(0)
+    expect((await sidecar.activitySnapshot(SessionId('session-1'))).map((row) => row.activityId).sort()).toEqual([
+      'external-running',
+      'ordinary-old',
+    ])
+
+    await markBackfillComplete(sidecar)
+    expect((await sidecar.listRepairQueueActivities()).map((row) => row.activityId)).toEqual(['external-running'])
+    const applied = await sidecar.pruneActivityJournal()
+    expect(applied.expiredActivities).toBe(1)
+    const remaining = await sidecar.activitySnapshot(SessionId('session-1'))
+    expect(remaining.map((row) => row.activityId)).toEqual(['external-running'])
+  })
+
+  it('非法 initialDelay 拒绝', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'acp-sidecar-delay-invalid-'))
+    roots.push(root)
+    expect(() => createAcpSidecar({ root, activityJournalInitialDelayMs: -1 })).toThrow(TypeError)
+    expect(() => createAcpSidecar({ root, activityJournalInitialDelayMs: 1.5 })).toThrow(TypeError)
+  })
+
+  it('启动后按 initialDelay 提前触发一次，initialDelay=0 则等待完整 interval', async () => {
+    const now = 10 * DAY
+    const early = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 1,
+      activityJournalKeepRevisionsPerActivity: 20,
+      activityJournalMaintenanceIntervalMs: 60_000,
+      activityJournalInitialDelayMs: 10,
+      externalRepairQueueBackfill: false,
+    })
+    await early.upsertActivity(journalActivity({ activityId: 'old', time: 1 }))
+    await early.backfillExternalSubagentRepairQueue()
+    await new Promise<void>((resolve) => setTimeout(resolve, 60))
+    expect(await early.activitySnapshot(SessionId('session-1'))).toEqual([])
+    await early.dispose()
+
+    const waiting = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 1,
+      activityJournalKeepRevisionsPerActivity: 20,
+      activityJournalMaintenanceIntervalMs: 60_000,
+      activityJournalInitialDelayMs: 0,
+      externalRepairQueueBackfill: false,
+    })
+    await waiting.upsertActivity(journalActivity({ activityId: 'old', time: 1 }))
+    await waiting.backfillExternalSubagentRepairQueue()
+    await new Promise<void>((resolve) => setTimeout(resolve, 60))
+    expect((await waiting.activitySnapshot(SessionId('session-1'))).length).toBe(1)
+    await waiting.dispose()
+  })
+
+  it('initialDelay=0 满 interval 后首跑，settle 后按 interval 递归调度', async () => {
+    const now = 10 * DAY
+    const sidecar = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 1,
+      activityJournalKeepRevisionsPerActivity: 20,
+      activityJournalMaintenanceIntervalMs: 40,
+      activityJournalInitialDelayMs: 0,
+      externalRepairQueueBackfill: false,
+    })
+    await sidecar.upsertActivity(journalActivity({ activityId: 'old-1', time: 1 }))
+    await sidecar.backfillExternalSubagentRepairQueue()
+    await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    expect((await sidecar.activitySnapshot(SessionId('session-1'))).map((row) => row.activityId)).toEqual(['old-1'])
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if ((await sidecar.activitySnapshot(SessionId('session-1'))).length === 0) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    }
+    expect(await sidecar.activitySnapshot(SessionId('session-1'))).toEqual([])
+    await sidecar.upsertActivity(journalActivity({ activityId: 'old-2', time: 1 }))
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if ((await sidecar.activitySnapshot(SessionId('session-1'))).length === 0) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    }
+    expect(await sidecar.activitySnapshot(SessionId('session-1'))).toEqual([])
+    await sidecar.dispose()
+  })
+
+  it('dispose 取消尚在首轮延迟前的 timer，不执行清理', async () => {
+    const now = 10 * DAY
+    const sidecar = makeSidecar({
+      now: () => now,
+      activityJournalRetentionDays: 1,
+      activityJournalKeepRevisionsPerActivity: 20,
+      activityJournalMaintenanceIntervalMs: 60_000,
+      activityJournalInitialDelayMs: 60_000,
+      externalRepairQueueBackfill: false,
+    })
+    await sidecar.upsertActivity(journalActivity({ activityId: 'old', time: 1 }))
+    await sidecar.backfillExternalSubagentRepairQueue()
+    await sidecar.dispose()
+    await new Promise<void>((resolve) => setTimeout(resolve, 30))
+    const reopened = createAcpSidecar({
+      root: sidecar.root,
+      activityJournalMaintenanceIntervalMs: 0,
+      externalRepairQueueBackfill: false,
+    })
+    sidecars.push(reopened)
+    expect((await reopened.activitySnapshot(SessionId('session-1'))).length).toBe(1)
   })
 })

@@ -151,8 +151,10 @@ class AcpActivityRemoteJournal extends RemoteJournalStream<ActivityWindowPage, A
       const before = cursor
       for (const activity of result.value.activities) {
         if (activity.revisionSeq > through) break
-        if (activity.revisionSeq !== cursor + 1)
-          throw new ActivityJournalProtocolError(`ACP activity repair page skipped revision ${String(cursor + 1)}`)
+        if (!Number.isSafeInteger(activity.revisionSeq) || activity.revisionSeq <= cursor)
+          throw new ActivityJournalProtocolError(
+            `ACP activity repair page returned out-of-range revision ${String(activity.revisionSeq)} after ${String(cursor)}`,
+          )
         current.set(activity.activityId, activity)
         cursor = activity.revisionSeq
       }

@@ -164,6 +164,8 @@ export const ACP_ACTIVITY_RETENTION_DEFAULT_DAYS = 30
 export const ACP_ACTIVITY_RETENTION_DEFAULT_KEEP_REVISIONS = 20
 export const ACP_ACTIVITY_RETENTION_DEFAULT_INTERVAL_MS = 6 * 60 * 60_000
 export const ACP_ACTIVITY_RETENTION_DEFAULT_BATCH_SIZE = 500
+export const ACP_ACTIVITY_RETENTION_DEFAULT_INITIAL_DELAY_MS = 5 * 60_000
+export const ACP_ACTIVITY_RETENTION_DEFAULT_EXPIRE_OLD_ACTIVITIES = true
 export const ACP_EXTERNAL_SUBAGENT_ANCHOR = 'external-subagent-record'
 /** Durable marker for the one-time background repair-queue upgrade backfill. */
 export const ACP_REPAIR_QUEUE_BACKFILL_META_KEY = 'external_subagent_repair_queue_backfill_v1'
@@ -222,6 +224,9 @@ export interface AcpActivityPruneStats {
   scanned: number
   deleted: number
   batches: number
+  expiredActivities: number
+  expiredSessions: number
+  trimmedRevisions: number
 }
 
 export type AcpActivityInput = Omit<AcpActivityRecord, 'activitySeq' | 'revisionSeq'> & {
@@ -738,6 +743,10 @@ export interface AcpSidecarOptions {
   readonly activityJournalMaintenanceIntervalMs?: number | undefined
   /** Rows scanned/deleted per prune batch (default 500). */
   readonly activityJournalPruneBatchSize?: number | undefined
+  /** Delete entire expired activities (default true; false keeps the legacy revision-only trim). */
+  readonly activityJournalExpireOldActivities?: boolean | undefined
+  /** Delay before the first maintenance run in ms (default 5min; 0 waits one interval). */
+  readonly activityJournalInitialDelayMs?: number | undefined
   /** Background one-time repair-queue backfill for pre-queue databases (default true). */
   readonly externalRepairQueueBackfill?: boolean | undefined
   /** Rows scanned per background backfill batch (default 20). */
@@ -1162,10 +1171,13 @@ class SidecarStore implements AcpSidecar {
   private readonly keepRevisions: number
   private readonly maintenanceIntervalMs: number
   private readonly pruneBatchSize: number
+  private readonly expireOldActivities: boolean
+  private readonly initialDelayMs: number
   private readonly repairQueueBackfillEnabled: boolean
   private readonly repairQueueBackfillBatchSize: number
   private readonly repairQueueBackfillMaxRows: number
-  private maintenanceTimer: ReturnType<typeof setInterval> | undefined
+  private maintenanceTimer: ReturnType<typeof setTimeout> | undefined
+  private maintenanceScheduled = false
   private maintenanceAbort = new AbortController()
   private pruneTask: Promise<AcpActivityPruneStats> | undefined
   private backfillAbort = new AbortController()
@@ -1227,6 +1239,12 @@ class SidecarStore implements AcpSidecar {
     this.keepRevisions = options.activityJournalKeepRevisionsPerActivity ?? ACP_ACTIVITY_RETENTION_DEFAULT_KEEP_REVISIONS
     this.maintenanceIntervalMs = options.activityJournalMaintenanceIntervalMs ?? ACP_ACTIVITY_RETENTION_DEFAULT_INTERVAL_MS
     this.pruneBatchSize = options.activityJournalPruneBatchSize ?? ACP_ACTIVITY_RETENTION_DEFAULT_BATCH_SIZE
+    this.expireOldActivities =
+      options.activityJournalExpireOldActivities ?? ACP_ACTIVITY_RETENTION_DEFAULT_EXPIRE_OLD_ACTIVITIES
+    const initialDelayMs = options.activityJournalInitialDelayMs ?? ACP_ACTIVITY_RETENTION_DEFAULT_INITIAL_DELAY_MS
+    if (!Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0)
+      throw new TypeError('dsh-acp sidecar: activity journal initial delay must be a non-negative integer')
+    this.initialDelayMs = initialDelayMs
     this.repairQueueBackfillEnabled = options.externalRepairQueueBackfill ?? true
     const backfillBatchSize = options.externalRepairQueueBackfillBatchSize ?? ACP_REPAIR_QUEUE_BACKFILL_BATCH_SIZE
     if (!Number.isSafeInteger(backfillBatchSize) || backfillBatchSize < 1)
@@ -2356,17 +2374,38 @@ class SidecarStore implements AcpSidecar {
     }
   }
 
-  private startActivityMaintenance(): void {
-    if (this.maintenanceTimer !== undefined) return
-    if (!Number.isFinite(this.maintenanceIntervalMs) || this.maintenanceIntervalMs <= 0) return
-    const timer = setInterval(() => {
-      if (this.disposed) return
-      void this.pruneActivityJournal().catch((error: unknown) => {
-        this.warn(`dsh-acp sidecar: activity journal maintenance failed (${errorMessage(error)})`)
+  private scheduleMaintenance(delayMs: number): void {
+    if (this.disposed || !this.maintenanceScheduled) return
+    const timer = setTimeout(() => {
+      if (this.maintenanceTimer === timer) this.maintenanceTimer = undefined
+      if (this.disposed || !this.maintenanceScheduled) return
+      const run = async (): Promise<void> => {
+        try {
+          await this.pruneActivityJournal()
+        } catch (error: unknown) {
+          this.warn(`dsh-acp sidecar: activity journal maintenance failed (${errorMessage(error)})`)
+        }
+      }
+      void run().finally(() => {
+        if (!this.disposed && this.maintenanceScheduled) this.scheduleMaintenance(this.maintenanceIntervalMs)
       })
-    }, this.maintenanceIntervalMs)
+    }, delayMs)
     timer.unref?.()
     this.maintenanceTimer = timer
+  }
+
+  private startActivityMaintenance(): void {
+    if (this.maintenanceScheduled) return
+    if (!Number.isFinite(this.maintenanceIntervalMs) || this.maintenanceIntervalMs <= 0) return
+    this.maintenanceScheduled = true
+    this.scheduleMaintenance(this.initialDelayMs > 0 ? this.initialDelayMs : this.maintenanceIntervalMs)
+  }
+
+  private hasRepairQueueBackfillMarker(db: DatabaseSync): boolean {
+    const marker = db
+      .prepare('SELECT 1 AS present FROM sidecar_meta WHERE key = ?')
+      .get(ACP_REPAIR_QUEUE_BACKFILL_META_KEY)
+    return marker !== undefined
   }
 
   private scheduleRepairQueueBackfill(): void {
@@ -2533,18 +2572,29 @@ class SidecarStore implements AcpSidecar {
     readonly retentionDays?: number
     readonly keepRevisions?: number
     readonly batchSize?: number
+    readonly expireOldActivities?: boolean
   }): Promise<AcpActivityPruneStats> {
     const days = options?.retentionDays ?? this.retentionDays
     const keep = options?.keepRevisions ?? this.keepRevisions
     const batchSize = options?.batchSize ?? this.pruneBatchSize
-    const stats: AcpActivityPruneStats = { scanned: 0, deleted: 0, batches: 0 }
+    const expireOldActivities = options?.expireOldActivities ?? this.expireOldActivities
+    const stats: AcpActivityPruneStats = {
+      scanned: 0,
+      deleted: 0,
+      batches: 0,
+      expiredActivities: 0,
+      expiredSessions: 0,
+      trimmedRevisions: 0,
+    }
     if (!Number.isFinite(days) || days <= 0) return stats
     if (!Number.isFinite(keep) || keep < 0) return stats
     if (!Number.isSafeInteger(batchSize) || batchSize < 1)
       throw new TypeError('dsh-acp activity prune batch size must be a positive integer')
+    if (typeof expireOldActivities !== 'boolean')
+      throw new TypeError('dsh-acp activity prune expireOldActivities must be a boolean')
     if (this.disposed) return stats
     if (this.pruneTask !== undefined) return await this.pruneTask
-    const task = this.runActivityPrune(stats, days, keep, batchSize, options?.now)
+    const task = this.runActivityPrune(stats, days, keep, batchSize, options?.now, expireOldActivities)
     this.pruneTask = task
     try {
       return await task
@@ -2562,12 +2612,81 @@ class SidecarStore implements AcpSidecar {
     keep: number,
     batchSize: number,
     nowOption: number | undefined,
+    expireOldActivities: boolean,
   ): Promise<AcpActivityPruneStats> {
     const db = this.openIfExists()
     if (db === undefined) return stats
     const signal = this.maintenanceAbort.signal
     const now = nowOption ?? this.now()
     const cutoff = now - days * 86_400_000
+    if (expireOldActivities && this.backfillTask === undefined && this.hasRepairQueueBackfillMarker(db)) {
+      const candidates = await this.retryBusy(
+        () =>
+          db
+            .prepare(
+              `SELECT a.dsh_session_id AS dsh_session_id, a.activity_id AS activity_id
+               FROM activity_journal a
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM external_subagent_repair_queue q
+                 WHERE q.dsh_session_id = a.dsh_session_id AND q.activity_id = a.activity_id
+               )
+               GROUP BY a.dsh_session_id, a.activity_id
+               HAVING MAX(a.time) < ?`,
+            )
+            .all(cutoff) as Array<{ dsh_session_id?: unknown; activity_id?: unknown }>,
+        signal,
+      )
+      const deleteActivity = db.prepare(
+        `DELETE FROM activity_journal
+         WHERE dsh_session_id = ? AND activity_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM activity_journal n
+             WHERE n.dsh_session_id = ? AND n.activity_id = ? AND n.time >= ?
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM external_subagent_repair_queue q
+             WHERE q.dsh_session_id = ? AND q.activity_id = ?
+           )`,
+      )
+      const expiredSessions = new Set<string>()
+      for (let offset = 0; offset < candidates.length; offset += batchSize) {
+        if (this.disposed || signal.aborted) break
+        const chunk = candidates.slice(offset, offset + batchSize)
+        let depleted = 0
+        await this.retryBusy(() => {
+          db.exec('BEGIN IMMEDIATE')
+          try {
+            for (const candidate of chunk) {
+              const sid = candidate.dsh_session_id
+              const aid = candidate.activity_id
+              if (typeof sid !== 'string' || typeof aid !== 'string') continue
+              const result = deleteActivity.run(sid, aid, sid, aid, cutoff, sid, aid)
+              const changes = Number(result.changes)
+              if (changes > 0) {
+                stats.expiredActivities += 1
+                expiredSessions.add(sid)
+                depleted += changes
+              }
+            }
+            db.exec('COMMIT')
+          } catch (error: unknown) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              /* preserve original */
+            }
+            throw error
+          }
+        }, signal)
+        if (depleted > 0) {
+          stats.deleted += depleted
+          stats.batches += 1
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      stats.expiredSessions = expiredSessions.size
+    }
+    if (this.disposed || signal.aborted) return stats
     const maxRow = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM activity_journal').get() as
       | { max_rowid?: number | bigint }
       | undefined
@@ -2623,6 +2742,7 @@ class SidecarStore implements AcpSidecar {
           }
         }, signal)
         stats.deleted += toDelete.length
+        stats.trimmedRevisions += toDelete.length
         stats.batches += 1
       }
       cursor = nextCursor
@@ -2705,8 +2825,9 @@ class SidecarStore implements AcpSidecar {
     if (this.closing !== undefined) return this.closing
     const closing = (async () => {
       this.disposed = true
+      this.maintenanceScheduled = false
       if (this.maintenanceTimer !== undefined) {
-        clearInterval(this.maintenanceTimer)
+        clearTimeout(this.maintenanceTimer)
         this.maintenanceTimer = undefined
       }
       this.maintenanceAbort.abort()

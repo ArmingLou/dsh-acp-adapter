@@ -272,6 +272,8 @@ export function installInstalledProfileRegistry(
     activityJournalKeepRevisionsPerActivity: readConfigNumber(config.activityJournalKeepRevisionsPerActivity),
     activityJournalMaintenanceIntervalMs: readConfigNumber(config.activityJournalMaintenanceIntervalMs),
     activityJournalPruneBatchSize: readConfigNumber(config.activityJournalPruneBatchSize),
+    activityJournalExpireOldActivities: readConfigBoolean(config.activityJournalExpireOldActivities),
+    activityJournalInitialDelayMs: readConfigNumber(config.activityJournalInitialDelayMs),
   })
   if (sidecar !== undefined) installAcpBackendGuard(ctx, { sidecar })
   // The additive composition has no AgentLoop constructor to hand this seam

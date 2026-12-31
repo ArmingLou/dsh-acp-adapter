@@ -16,6 +16,8 @@ export interface AcpRetentionSettings {
   activityJournalKeepRevisionsPerActivity?: number
   activityJournalMaintenanceIntervalMs?: number
   activityJournalPruneBatchSize?: number
+  activityJournalExpireOldActivities?: boolean
+  activityJournalInitialDelayMs?: number
 }
 export interface AcpProbeSettings {
   probeCacheTtlMs?: number
@@ -33,6 +35,8 @@ export interface Config {
   activityJournalKeepRevisionsPerActivity?: Volatile<number>
   activityJournalMaintenanceIntervalMs?: Volatile<number>
   activityJournalPruneBatchSize?: Volatile<number>
+  activityJournalExpireOldActivities?: Volatile<boolean>
+  activityJournalInitialDelayMs?: Volatile<number>
   probeCacheTtlMs?: Volatile<number>
   probeAutoRefresh?: Volatile<boolean>
   probeEofGraceMs?: Volatile<number>
@@ -159,18 +163,24 @@ export const acpSettingsSchema: ((value: unknown) => AcpSettings) & { toJSON(): 
       'activityJournalKeepRevisionsPerActivity',
       'activityJournalMaintenanceIntervalMs',
       'activityJournalPruneBatchSize',
+      'activityJournalInitialDelayMs',
     ] as const) {
       const raw = value[key]
       if (raw === undefined) continue
-      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || !Number.isInteger(raw))
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0)
         throw new TypeError(`dsh-acp settings: "${key}" must be a non-negative integer`)
       retention[key] = raw
+    }
+    if (value['activityJournalExpireOldActivities'] !== undefined) {
+      if (typeof value['activityJournalExpireOldActivities'] !== 'boolean')
+        throw new TypeError('dsh-acp settings: "activityJournalExpireOldActivities" must be a boolean')
+      retention.activityJournalExpireOldActivities = value['activityJournalExpireOldActivities']
     }
     const probe: AcpProbeSettings = {}
     for (const key of ['probeCacheTtlMs', 'probeEofGraceMs'] as const) {
       const raw = value[key]
       if (raw === undefined) continue
-      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || !Number.isInteger(raw))
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0)
         throw new TypeError(`dsh-acp settings: "${key}" must be a non-negative integer`)
       probe[key] = raw
     }
@@ -202,6 +212,8 @@ const SettingsSchema = z.object({
   activityJournalKeepRevisionsPerActivity: RetentionNumber,
   activityJournalMaintenanceIntervalMs: RetentionNumber,
   activityJournalPruneBatchSize: RetentionNumber,
+  activityJournalExpireOldActivities: z.boolean(),
+  activityJournalInitialDelayMs: RetentionNumber,
   probeCacheTtlMs: RetentionNumber,
   probeAutoRefresh: z.boolean(),
   probeEofGraceMs: RetentionNumber,
@@ -214,6 +226,8 @@ const NativeConfig = z.object({
   activityJournalKeepRevisionsPerActivity: RetentionNumber.volatile(),
   activityJournalMaintenanceIntervalMs: RetentionNumber.volatile(),
   activityJournalPruneBatchSize: RetentionNumber.volatile(),
+  activityJournalExpireOldActivities: z.boolean().volatile(),
+  activityJournalInitialDelayMs: RetentionNumber.volatile(),
   probeCacheTtlMs: RetentionNumber.volatile(),
   probeAutoRefresh: z.boolean().volatile(),
   probeEofGraceMs: RetentionNumber.volatile(),

@@ -34,12 +34,14 @@ it('imports legacy retention and probe settings only when the current profile la
   try {
     await writeFile(
       join(home, 'settings.yaml'),
-      'dsh-acp:\n  agents:\n    codex:\n      name: Codex\n      command: codex-acp\n  activityJournalRetentionDays: 14\n  activityJournalKeepRevisionsPerActivity: 5\n  probeCacheTtlMs: 60000\n  probeAutoRefresh: true\n  probeEofGraceMs: 1200\n',
+      'dsh-acp:\n  agents:\n    codex:\n      name: Codex\n      command: codex-acp\n  activityJournalRetentionDays: 14\n  activityJournalKeepRevisionsPerActivity: 5\n  activityJournalExpireOldActivities: false\n  activityJournalInitialDelayMs: 300000\n  probeCacheTtlMs: 60000\n  probeAutoRefresh: true\n  probeEofGraceMs: 1200\n',
     )
     const parsed = await readLegacyAcpSettings(home)
     expect(parsed).toMatchObject({
       activityJournalRetentionDays: 14,
       activityJournalKeepRevisionsPerActivity: 5,
+      activityJournalExpireOldActivities: false,
+      activityJournalInitialDelayMs: 300000,
       probeCacheTtlMs: 60000,
       probeAutoRefresh: true,
       probeEofGraceMs: 1200,
@@ -48,6 +50,17 @@ it('imports legacy retention and probe settings only when the current profile la
       Config['~standard'].validate({ agents: {}, probeAutoRefresh: 'yes' }),
     ).toThrow(TypeError)
     expect(() => Config['~standard'].validate({ agents: {}, probeCacheTtlMs: -1 })).toThrow(TypeError)
+    expect(() => Config['~standard'].validate({ agents: {}, activityJournalInitialDelayMs: -1 })).toThrow(TypeError)
+    expect(() =>
+      Config['~standard'].validate({ agents: {}, activityJournalExpireOldActivities: 'yes' }),
+    ).toThrow(TypeError)
+    const timerConfig = Config({
+      agents: {},
+      activityJournalExpireOldActivities: true,
+      activityJournalInitialDelayMs: 300000,
+    })
+    expect(timerConfig.activityJournalExpireOldActivities?.get()).toBe(true)
+    expect(timerConfig.activityJournalInitialDelayMs?.get()).toBe(300000)
     const configured = Config({ agents: {}, probeCacheTtlMs: 0, probeAutoRefresh: false, probeEofGraceMs: 0 })
     expect(configured.probeCacheTtlMs?.get()).toBe(0)
     expect(configured.probeAutoRefresh?.get()).toBe(false)
@@ -68,6 +81,8 @@ it('publishes a rehydratable form while keeping host-only Agent validation', asy
     'activityJournalKeepRevisionsPerActivity',
     'activityJournalMaintenanceIntervalMs',
     'activityJournalPruneBatchSize',
+    'activityJournalExpireOldActivities',
+    'activityJournalInitialDelayMs',
     'probeCacheTtlMs',
     'probeAutoRefresh',
     'probeEofGraceMs',

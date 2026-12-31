@@ -4,6 +4,28 @@
 
 User-facing changes and upgrade notes. See [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for publication dates, exact installation instructions, and checksums. Historical entries were reconstructed from tag diffs; npm packages were not republished.
 
+## 0.2.1-rc.2.11
+
+### 中文
+
+- Activity Journal 整段过期：默认按 `(dsh_session_id, activity_id)` 聚合 `MAX(time) < cutoff` 把已超过 30 天窗口的 activity 整段删除（即使其 revision 数不超过 K）；存活 activity 仍按 `activityJournalKeepRevisionsPerActivity`（默认 20）裁剪超窗旧 revision。新增插件配置 `activityJournalExpireOldActivities`（默认 `true`；`false` 回退旧的只裁剪超窗旧 revision 行为），`activityJournalRetentionDays=0` 仍关闭全部清理。
+- 整段删除安全：先收集候选再按批事务删除（活动批次事务原子删除整个 activity，批间让出事件循环），事务内二次校验期间无新 live revision 且 activity 不在 `external_subagent_repair_queue` 中；backfill 未完成（任务在飞或 marker 缺失）时在线 prune 跳过整段过期，保留 running 外部子代理投影。统计扩展为 `scanned/deleted/batches/expiredActivities/expiredSessions/trimmedRevisions`。
+- 启动维护调度：改为递归 `setTimeout`（单 timer、single-flight prune），启动后 5 分钟（`activityJournalInitialDelayMs` 默认 `300000`ms，`0` 回退等一个 6h interval）先跑一轮，settle 后每 6h 再跑；dispose 取消 timer、停止后续调度并等待在飞任务，循环中的 `setImmediate` 在关闭后及时退出。
+- 离线脚本 `scripts/maintain-activity-journal.mjs`：`--apply`/`--dry-run` 支持整段 activity 过期及 `--expire-old-activities <true|false>` 开关，规则与在线一致（同事务二次校验、repair queue 豁免）；缺少 backfill marker 的 `--apply` 会先自动回填 repair queue；输出新增 `expireOldActivities`、`autoBackfill`、`expiredActivities`、`expiredRows`、`expiredSessions`、`trimmedRevisions`，保留原有停服/锁/备份/VACUUM/安全门。
+- 升级注意：整段过期会实际删除旧活动明细（对话历史正文仍保留但旧活动时间线不再展示），首次上线建议先停 DSH 做离线 `--dry-run` 核对再 `--apply`（自动备份+VACUUM）；如需回滚可设 `activityJournalExpireOldActivities=false`，或将 `activityJournalInitialDelayMs=0` 回退旧 6h 首跑。
+- 客户端 Activity Journal 缺口修复：`AcpActivityRemoteJournal.readPage` 与 host `activityFollow` 对齐，接受整段过期或旧 revision 裁剪产生的 `revisionSeq` 空洞（按 `revision_seq` 升序读取 `>cursor` 且 `<=through` 的存活行重建 current），缺口修复不再因跳号永久失败；保留空页/无进展/越界协议错误与中止检查，follow 开场与后续连续 live revision 追加正常（`prepend` 客户端未使用）。
+
+
+### English
+
+- Activity Journal whole-activity expiry: by default replaces old revision-only retention with whole-activity deletion by `(dsh_session_id, activity_id)` when `MAX(time) < cutoff` (even when the activity has <= K revisions), while surviving activities keep trimming expired old revisions beyond `activityJournalKeepRevisionsPerActivity` (default 20). Adds plugin setting `activityJournalExpireOldActivities` (default `true`; `false` restores the legacy revision-only behavior); `activityJournalRetentionDays=0` still disables all pruning.
+- Deletion safety: candidates are collected first and removed in batched transactions (one atomic transaction deletes a whole activity, yielding between batches), with an in-transaction recheck that no live revision appeared and the activity is not in `external_subagent_repair_queue`; online prune skips whole-activity expiry while backfill is incomplete (task in flight or marker absent) so running external subagent projections survive. Prune stats now include `scanned/deleted/batches/expiredActivities/expiredSessions/trimmedRevisions`.
+- Startup maintenance scheduling: replaces `setInterval` with recursive `setTimeout` (single timer, single-flight prune); the first run happens 5 minutes after startup (`activityJournalInitialDelayMs` default `300000`ms; `0` waits one 6h interval as before), then every 6h after settle. Dispose clears the timer, stops rescheduling and awaits in-flight work; maintenance yields exit promptly after close.
+- Offline script `scripts/maintain-activity-journal.mjs`: `--apply`/`--dry-run` support whole-activity expiry and `--expire-old-activities <true|false>` using the same rules as the online path (in-transaction recheck and repair-queue exemption); `--apply` auto-backfills the repair queue when its marker is absent; output adds `expireOldActivities`, `autoBackfill`, `expiredActivities`, `expiredRows`, `expiredSessions` and `trimmedRevisions` while keeping the existing stop/lock/backup/VACUUM/safety gates.
+- Upgrade notes: whole-activity expiry removes old activity detail (conversation history stays readable but old activity timelines no longer render); run the offline `--dry-run` then `--apply` (backup + VACUUM) with DSH stopped for the first rollout; rollback with `activityJournalExpireOldActivities=false` or restore the old 6h-first-run behavior with `activityJournalInitialDelayMs=0`.
+- Client Activity Journal gap repair: `AcpActivityRemoteJournal.readPage` now aligns with the host `activityFollow` by accepting `revisionSeq` holes created by whole-activity expiry or legacy revision trimming (it folds surviving rows in ascending `revision_seq` within `>cursor` and `<=through` to rebuild the current projection), so gap repair no longer fails permanently on skipped revisions; empty/no-progress/out-of-range protocol errors and abort checks are retained, and follow opening plus contiguous live revision appends keep working (`prepend` is unused by the activity client).
+
+
 ## 0.2.1-rc.2.10
 
 ### 中文

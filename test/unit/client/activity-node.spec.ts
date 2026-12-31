@@ -1569,7 +1569,14 @@ describe('ACP activity conversation node', () => {
       },
       activityPage: async () => ({
         ok: true as const,
-        value: { sessionId: 'dsh-1', cursor: 2, head: 4, activities: [row(4)], nextCursor: null, hasMore: false },
+        value: {
+          sessionId: 'dsh-1',
+          cursor: 2,
+          head: 4,
+          activities: [row(4), row(3)],
+          nextCursor: null,
+          hasMore: false,
+        },
       }),
     }
     const factory = activityStreamFactory()
